@@ -384,7 +384,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
         // (last_target_pos): seed there, masks follow. Mirrors mainline's
         // [id_last @ n_past, mask @ n_past+1, ...] block geometry.
         const llama_pos draft_pos_base = last_target_pos >= 0
-                ? last_target_pos + 1
+                ? last_target_pos
                 : (llama_pos) target_window_rows;
         common_batch_add(batch, id_last, draft_pos_base, { 0 }, output_seed_row);
         for (int32_t i = 1; i < batch_len; ++i) {
