@@ -937,7 +937,7 @@ ggml_cgraph * llm_build_context::build_gemma4() {
 
     auto inp_out_ids = n_tokens > 1 ? build_inp_out_ids() : nullptr;
 
-    if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH) {
+    if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH && lctx.dflash.capture == nullptr) {
         return build_gemma4_graph_parallel(*this, lctx, ctx0, inpL, inp_pos, inp_out_ids,
                                      KQ_mask, KQ_mask_swa, n_tokens,  cb);
     }
@@ -975,7 +975,11 @@ ggml_cgraph * llm_build_context::build_gemma4() {
 
     // KV-shared tail never writes KV: only output rows are needed
     const int  n_layer_kv_from_start = hparams.n_layer_kv_from_start;
-    const bool prune_shared = inp_out_ids && n_outputs < n_tokens &&
+    // DFlash needs every prompt row at each requested target layer. The shared-KV
+    // tail otherwise prunes to the last row, which makes l_out-24/l_out-36 1-row
+    // tensors and breaks feature capture for the draft.
+    const bool prune_shared = lctx.dflash.capture == nullptr &&
+                              inp_out_ids && n_outputs < n_tokens &&
                               n_layer_kv_from_start > 0 && n_layer_kv_from_start < n_layer &&
                               cparams.n_seq_max == 1 && !cparams.embeddings;
     int  n_rows = n_tokens;
