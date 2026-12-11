@@ -1,7 +1,6 @@
 #include "iqk_common.h"
 #include "iqk_gemm_ktquants.h"
 #include "ggml.h"
-#include "tq-lut-i8.h"
 
 #ifdef IQK_IMPLEMENT
 
@@ -9,6 +8,7 @@
 
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
+#include "tq-lut-i8.h"
 
 #ifdef __x86_64__
 

@@ -22,6 +22,23 @@
 #include <arm_neon.h>
 #endif
 
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+
+#if defined(__ARM_NEON) && defined(__aarch64__)
+static inline float32x4_t iqk_v_expf(float32x4_t x) {
+    float32x4_t r;
+    for (int i = 0; i < 4; ++i) r[i] = expf(x[i]);
+    return r;
+}
+static inline float32x4_t iqk_v_silu(float32x4_t x) {
+    float32x4_t r;
+    for (int i = 0; i < 4; ++i) r[i] = x[i] / (1.0f + expf(-x[i]));
+    return r;
+}
+#endif
+
 bool iqk_has_fancy_simd(void) {
 #ifdef HAVE_FANCY_SIMD
     return true;
@@ -62,7 +79,7 @@ inline float32x4_t v_sigmoid(float32x4_t x) {
     const float32x4_t one = vdupq_n_f32(1.0f);
     const float32x4_t zero = vdupq_n_f32(0.0f);
     const float32x4_t neg_x = vsubq_f32(zero, x);
-    const float32x4_t exp_neg_x = v_expf(neg_x);
+    const float32x4_t exp_neg_x = iqk_v_expf(neg_x);
     const float32x4_t one_plus_exp_neg_x = vaddq_f32(one, exp_neg_x);
     return vdivq_f32(one, one_plus_exp_neg_x);
 }
@@ -72,7 +89,7 @@ inline __m256 v_sigmoid(__m256 x) {
     const __m256 one = _mm256_set1_ps(1);
     const __m256 zero  = _mm256_setzero_ps();
     const __m256 neg_x = _mm256_sub_ps(zero, x);
-    const __m256 exp_neg_x = v_expf(neg_x);
+    const __m256 exp_neg_x = iqk_v_expf(neg_x);
     const __m256 one_plus_exp_neg_x = _mm256_add_ps(one, exp_neg_x);
     return _mm256_div_ps(one, one_plus_exp_neg_x);
 }
@@ -82,7 +99,7 @@ inline __m512 v_sigmoid(__m512 x) {
     const __m512 one = _mm512_set1_ps(1);
     const __m512 zero = _mm512_setzero_ps();
     const __m512 neg_x = _mm512_sub_ps(zero, x);
-    const __m512 exp_neg_x = v_expf(neg_x);
+    const __m512 exp_neg_x = iqk_v_expf(neg_x);
     const __m512 one_plus_exp_neg_x = _mm512_add_ps(one, exp_neg_x);
     return _mm512_div_ps(one, one_plus_exp_neg_x);
 }
@@ -608,7 +625,7 @@ float iqk_exp_with_thresh_impl(int n, float * logits, float max, float min) {
     for (int j = 0; j < n/8; ++j) {
         auto x = _mm256_loadu_ps(logits);
         auto mask = _mm256_cmp_ps(x, vmin, _CMP_GE_OQ);
-        auto exp_x = v_expf(_mm256_sub_ps(x, vmax));
+        auto exp_x = iqk_v_expf(_mm256_sub_ps(x, vmax));
         exp_x = _mm256_and_ps(exp_x, mask);
         vsum = _mm256_add_ps(vsum, exp_x);
         _mm256_storeu_ps(logits, exp_x);
@@ -696,15 +713,15 @@ bool iqk_ssm_conv4(int nr, int nc, int nt,
             }
 #if defined __AVX512F__ && defined __AVX512DQ__
             if (dst_silu) {
-                _mm512_storeu_ps(x, v_silu(_mm512_insertf32x8(_mm512_castps256_ps512(sum1), sum2, 1)));
+                _mm512_storeu_ps(x, iqk_v_silu(_mm512_insertf32x8(_mm512_castps256_ps512(sum1), sum2, 1)));
             } else {
                 _mm256_storeu_ps(x+0, sum1);
                 _mm256_storeu_ps(x+8, sum2);
             }
 #else
             if (dst_silu) {
-                sum1 = v_silu(sum1);
-                sum2 = v_silu(sum2);
+                sum1 = iqk_v_silu(sum1);
+                sum2 = iqk_v_silu(sum2);
             }
             _mm256_storeu_ps(x+0, sum1);
             _mm256_storeu_ps(x+8, sum2);
@@ -773,8 +790,8 @@ bool iqk_ssm_conv4(int nr, int nc, int nt,
                 sum2.val[j] = vfmaq_f32(sum2.val[j], vs[7].val[j], vc[6].val[j]);
                 sum2.val[j] = vfmaq_f32(sum2.val[j], vs[4].val[j], vc[7].val[j]);
                 if (dst_silu) {
-                    sum1.val[j] = v_silu(sum1.val[j]);
-                    sum2.val[j] = v_silu(sum2.val[j]);
+                    sum1.val[j] = iqk_v_silu(sum1.val[j]);
+                    sum2.val[j] = iqk_v_silu(sum2.val[j]);
                 }
             }
             vst1q_f32_x2(x+0, sum1);
@@ -793,8 +810,8 @@ bool iqk_ssm_conv4(int nr, int nc, int nt,
                 sum2.val[j] = vfmaq_f32(sum2.val[j], vs[4].val[j], vc[6].val[j]);
                 sum2.val[j] = vfmaq_f32(sum2.val[j], vs[5].val[j], vc[7].val[j]);
                 if (dst_silu) {
-                    sum1.val[j] = v_silu(sum1.val[j]);
-                    sum2.val[j] = v_silu(sum2.val[j]);
+                    sum1.val[j] = iqk_v_silu(sum1.val[j]);
+                    sum2.val[j] = iqk_v_silu(sum2.val[j]);
                 }
             }
             vst1q_f32_x2(x+0, sum1);
@@ -813,8 +830,8 @@ bool iqk_ssm_conv4(int nr, int nc, int nt,
                 sum2.val[j] = vfmaq_f32(sum2.val[j], vs[5].val[j], vc[6].val[j]);
                 sum2.val[j] = vfmaq_f32(sum2.val[j], vs[6].val[j], vc[7].val[j]);
                 if (dst_silu) {
-                    sum1.val[j] = v_silu(sum1.val[j]);
-                    sum2.val[j] = v_silu(sum2.val[j]);
+                    sum1.val[j] = iqk_v_silu(sum1.val[j]);
+                    sum2.val[j] = iqk_v_silu(sum2.val[j]);
                 }
             }
             vst1q_f32_x2(x+0, sum1);
@@ -833,8 +850,8 @@ bool iqk_ssm_conv4(int nr, int nc, int nt,
                 sum2.val[j] = vfmaq_f32(sum2.val[j], vs[6].val[j], vc[6].val[j]);
                 sum2.val[j] = vfmaq_f32(sum2.val[j], vs[7].val[j], vc[7].val[j]);
                 if (dst_silu) {
-                    sum1.val[j] = v_silu(sum1.val[j]);
-                    sum2.val[j] = v_silu(sum2.val[j]);
+                    sum1.val[j] = iqk_v_silu(sum1.val[j]);
+                    sum2.val[j] = iqk_v_silu(sum2.val[j]);
                 }
             }
             vst1q_f32_x2(x+0, sum1);
@@ -857,8 +874,8 @@ bool iqk_ssm_conv4(int nr, int nc, int nt,
             }
             if (dst_silu) {
                 for (int j = 0; j < 2; ++j) {
-                    sum1.val[j] = v_silu(sum1.val[j]);
-                    sum2.val[j] = v_silu(sum2.val[j]);
+                    sum1.val[j] = iqk_v_silu(sum1.val[j]);
+                    sum2.val[j] = iqk_v_silu(sum2.val[j]);
                 }
             }
             vst1q_f32_x2(x+0, sum1);
@@ -900,10 +917,10 @@ inline float sum_row_squared(int ncols, const float * x) {
     //for (int j = 0; j < ncols; ++j) sum += x[j]*x[j];
     return sum;
 }
-inline float sum_row_squared(int ncols, const ggml_half * x) {
+inline float sum_row_squared(int ncols, const ggml_fp16_t * x) {
     float sum = 0;
     for (int j = 0; j < ncols; ++j) {
-        float v = GGML_FP16_TO_FP32(x[j]);
+        float v = ggml_fp16_to_fp32(x[j]);
         sum += v*v;
     }
     return sum;
@@ -911,7 +928,7 @@ inline float sum_row_squared(int ncols, const ggml_half * x) {
 inline float sum_row_squared(int ncols, const ggml_bf16_t * x) {
     float sum = 0;
     for (int j = 0; j < ncols; ++j) {
-        float v = GGML_BF16_TO_FP32(x[j]);
+        float v = ggml_bf16_to_fp32(x[j]);
         sum += v*v;
     }
     return sum;
@@ -934,17 +951,17 @@ inline void rms_rms_add(int ncols, float scale1, float scale2, const float * x1,
         dst[j] = scale1 * c1[j] * x1[j] + scale2 * c2[j] * x2[j];
     }
 }
-inline void rms_rms_add(int ncols, float scale1, float scale2, const ggml_half * x1, const ggml_half * x2, const float * c1, const float * c2, float * dst) {
+inline void rms_rms_add(int ncols, float scale1, float scale2, const ggml_fp16_t * x1, const ggml_fp16_t * x2, const float * c1, const float * c2, float * dst) {
     for (int j = 0; j < ncols; ++j) {
-        float v1 = GGML_FP16_TO_FP32(x1[j]);
-        float v2 = GGML_FP16_TO_FP32(x2[j]);
+        float v1 = ggml_fp16_to_fp32(x1[j]);
+        float v2 = ggml_fp16_to_fp32(x2[j]);
         dst[j] = scale1 * c1[j] * v1 + scale2 * c2[j] * v2;
     }
 }
 inline void rms_rms_add(int ncols, float scale1, float scale2, const ggml_bf16_t * x1, const ggml_bf16_t * x2, const float * c1, const float * c2, float * dst) {
     for (int j = 0; j < ncols; ++j) {
-        float v1 = GGML_BF16_TO_FP32(x1[j]);
-        float v2 = GGML_BF16_TO_FP32(x2[j]);
+        float v1 = ggml_bf16_to_fp32(x1[j]);
+        float v2 = ggml_bf16_to_fp32(x2[j]);
         dst[j] = scale1 * c1[j] * v1 + scale2 * c2[j] * v2;
     }
 }
@@ -990,8 +1007,8 @@ void iqk_rms_rms_add(struct ggml_tensor * dst, int ith, int nth) {
             sum2 = sum_row_squared(ncols, (const float *)src2->data + ir*ncols);
         }
         else if (src0->type == GGML_TYPE_F16) {
-            sum1 = sum_row_squared(ncols, (const ggml_half *)src0->data + ir*ncols);
-            sum2 = sum_row_squared(ncols, (const ggml_half *)src2->data + ir*ncols);
+            sum1 = sum_row_squared(ncols, (const ggml_fp16_t *)src0->data + ir*ncols);
+            sum2 = sum_row_squared(ncols, (const ggml_fp16_t *)src2->data + ir*ncols);
         }
         else {
             sum1 = sum_row_squared(ncols, (const ggml_bf16_t *)src0->data + ir*ncols);
@@ -1006,7 +1023,7 @@ void iqk_rms_rms_add(struct ggml_tensor * dst, int ith, int nth) {
             rms_rms_add(ncols, scale1, scale2, (const float *)src0->data + ir*ncols, (const float *)src2->data + ir*ncols, c1, c2, y);
         }
         else if (src0->type == GGML_TYPE_F16) {
-            rms_rms_add(ncols, scale1, scale2, (const ggml_half *)src0->data + ir*ncols, (const ggml_half *)src2->data + ir*ncols, c1, c2, y);
+            rms_rms_add(ncols, scale1, scale2, (const ggml_fp16_t *)src0->data + ir*ncols, (const ggml_fp16_t *)src2->data + ir*ncols, c1, c2, y);
         }
         else {
             rms_rms_add(ncols, scale1, scale2, (const ggml_bf16_t *)src0->data + ir*ncols, (const ggml_bf16_t *)src2->data + ir*ncols, c1, c2, y);
@@ -1021,11 +1038,11 @@ inline void iqk_blend_row(int n, int nidx, const Data * x, const Idx * idx, Data
     if constexpr (std::is_same_v<Data, float>) {
         b = c;
     }
-    else if constexpr (std::is_same_v<Data, ggml_half>) {
-        b = GGML_FP32_TO_FP16(c);
+    else if constexpr (std::is_same_v<Data, ggml_fp16_t>) {
+        b = ggml_fp32_to_fp16(c);
     }
     else {
-        b = GGML_FP32_TO_BF16(c);
+        b = ggml_fp32_to_bf16(c);
     }
     if (y != x) {
         for (int j = 0; j < n; ++j) y[j] = x[j];
@@ -1065,7 +1082,7 @@ void iqk_blend(struct ggml_tensor * dst, int ith, int nth) {
                 iqk_blend_row(src0->ne[0], src1->ne[0], (const float *)x, (const int32_t *)idx, (float *)y, c);
             }
             else if (src0->type == GGML_TYPE_F16) {
-                iqk_blend_row(src0->ne[0], src1->ne[0], (const ggml_half *)x, (const int32_t *)idx, (ggml_half *)y, c);
+                iqk_blend_row(src0->ne[0], src1->ne[0], (const ggml_fp16_t *)x, (const int32_t *)idx, (ggml_fp16_t *)y, c);
             }
             else {
                 iqk_blend_row(src0->ne[0], src1->ne[0], (const ggml_bf16_t *)x, (const int32_t *)idx, (ggml_bf16_t *)y, c);
@@ -1075,7 +1092,7 @@ void iqk_blend(struct ggml_tensor * dst, int ith, int nth) {
                 iqk_blend_row(src0->ne[0], src1->ne[0], (const float *)x, (const int64_t *)idx, (float *)y, c);
             }
             else if (src0->type == GGML_TYPE_F16) {
-                iqk_blend_row(src0->ne[0], src1->ne[0], (const ggml_half *)x, (const int64_t *)idx, (ggml_half *)y, c);
+                iqk_blend_row(src0->ne[0], src1->ne[0], (const ggml_fp16_t *)x, (const int64_t *)idx, (ggml_fp16_t *)y, c);
             }
             else {
                 iqk_blend_row(src0->ne[0], src1->ne[0], (const ggml_bf16_t *)x, (const int64_t *)idx, (ggml_bf16_t *)y, c);
@@ -1085,7 +1102,7 @@ void iqk_blend(struct ggml_tensor * dst, int ith, int nth) {
 }
 
 namespace {
-inline void iqk_add_f16(int n, const ggml_half * x, ggml_half * y) {
+inline void iqk_add_f16(int n, const ggml_fp16_t * x, ggml_fp16_t * y) {
     int i = 0;
 #if defined __AVX2__ && defined __F16C__
     for ( ; i + 7 < n; i += 8) {
@@ -1096,8 +1113,8 @@ inline void iqk_add_f16(int n, const ggml_half * x, ggml_half * y) {
     }
 #endif
     for (; i < n; ++i) {
-        float y32 = GGML_FP16_TO_FP32(y[i]) + GGML_FP16_TO_FP32(x[i]);
-        y[i] = GGML_FP32_TO_FP16(y32);
+        float y32 = ggml_fp16_to_fp32(y[i]) + ggml_fp16_to_fp32(x[i]);
+        y[i] = ggml_fp32_to_fp16(y32);
     }
 }
 }
@@ -1117,8 +1134,8 @@ void iqk_mask_topk(struct ggml_tensor * dst, int ith, int nth) {
     int first = ith*npt;
     int last  = std::min(first + npt, nrows);
 
-    auto hinf  = GGML_FP32_TO_FP16(-INFINITY);
-    auto hzero = GGML_FP32_TO_FP16(0.0f);
+    auto hinf  = ggml_fp32_to_fp16(-INFINITY);
+    auto hzero = ggml_fp32_to_fp16(0.0f);
 
     int n = dst->ne[0];
     int nidx = topk->ne[0];
@@ -1129,8 +1146,8 @@ void iqk_mask_topk(struct ggml_tensor * dst, int ith, int nth) {
         int i1 = ir - i3*dst->ne[1]*dst->ne[2] - i2*dst->ne[1];
         auto idx = (const int *)((const char *)topk->data + topk->nb[1]*i1 + topk->nb[2]*i2 + topk->nb[3]*i3);
         if (dst->type == GGML_TYPE_F16) {
-            auto x = (const ggml_half *)((const char *)mask->data + mask->nb[1]*i1 + mask->nb[2]*i2 + mask->nb[3]*i3);
-            auto y = (ggml_half *)((char *)dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+            auto x = (const ggml_fp16_t *)((const char *)mask->data + mask->nb[1]*i1 + mask->nb[2]*i2 + mask->nb[3]*i3);
+            auto y = (ggml_fp16_t *)((char *)dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
             if (i1 < topk->ne[1]) {
                 for (int j = 0; j < n; ++j) y[j] = hinf;
                 for (int j = 0; j < nidx; ++j) y[idx[j]] = hzero;
@@ -1162,7 +1179,7 @@ inline void iqk_scaled_sigmoid(int n, const float * x, float * y, float s_before
         auto one = _mm512_set1_ps(1.0f);
         for (; i + 15 < n; i += 16) {
             auto vx = _mm512_mul_ps(vsb, _mm512_loadu_ps(x + i));
-            auto exp_vx = v_expf(vx);
+            auto exp_vx = iqk_v_expf(vx);
             auto vy = _mm512_div_ps(vsa, _mm512_add_ps(one, exp_vx));
             _mm512_storeu_ps(y + i, vy);
         }
@@ -1175,7 +1192,7 @@ inline void iqk_scaled_sigmoid(int n, const float * x, float * y, float s_before
         auto one = _mm256_set1_ps(1.0f);
         for (; i + 7 < n; i += 8) {
             auto vx = _mm256_mul_ps(vsb, _mm256_loadu_ps(x + i));
-            auto exp_vx = v_expf(vx);
+            auto exp_vx = iqk_v_expf(vx);
             auto vy = _mm256_div_ps(vsa, _mm256_add_ps(one, exp_vx));
             _mm256_storeu_ps(y + i, vy);
         }
@@ -1188,7 +1205,7 @@ inline void iqk_scaled_sigmoid(int n, const float * x, float * y, float s_before
         auto one = vdupq_n_f32(1.0f);
         for (; i + 3 < n; i += 4) {
             auto vx = vmulq_f32(vsb, vld1q_f32(x + i));
-            auto exp_vx = v_expf(vx);
+            auto exp_vx = iqk_v_expf(vx);
             auto vy = vdivq_f32(vsa, vaddq_f32(one, exp_vx));
             vst1q_f32(y + i, vy);
         }
@@ -1242,7 +1259,7 @@ inline void multi_add_unary_64(int ne0, int nsum, const float * gate, const floa
         for (int j = 0; j < 8; ++j) {
             auto g = _mm256_loadu_ps(gate + 8*j);
             auto u = _mm256_loadu_ps(up   + 8*j);
-            g = _mm256_add_ps(one, v_expf(_mm256_sub_ps(zero, g)));
+            g = _mm256_add_ps(one, iqk_v_expf(_mm256_sub_ps(zero, g)));
             acc[j] = _mm256_add_ps(acc[j], _mm256_div_ps(u, g));
         }
         gate += ne0;
@@ -1326,8 +1343,8 @@ inline void compute_inkling2_control(int n, float * y, const float * x0l, const 
     //    auto v1l = _mm256_loadu_ps(x1l + i);
     //    auto v0r = _mm256_loadu_ps(x0r + i);
     //    auto v1r = _mm256_loadu_ps(x1r + i);
-    //    auto exp_l = v_expf(_mm256_mul_ps(two, v0l));
-    //    auto exp_r = v_expf(_mm256_mul_ps(two, v0r));
+    //    auto exp_l = iqk_v_expf(_mm256_mul_ps(two, v0l));
+    //    auto exp_r = iqk_v_expf(_mm256_mul_ps(two, v0r));
     //    auto exp_l_p1 = _mm256_add_ps(exp_l, one);
     //    auto exp_r_p1 = _mm256_add_ps(exp_r, one);
     //    auto v1 = _mm256_mul_ps(_mm256_mul_ps(two, v1l), exp_r_p1);
@@ -1339,9 +1356,9 @@ inline void compute_inkling2_control(int n, float * y, const float * x0l, const 
     for (; i < n; i += 32) {
         for (int k = 0; k < 4; ++k) {
             v0l[k] = _mm256_loadu_ps(x0l + i + 8*k);
-            v0l[k] = v_expf(_mm256_mul_ps(two, v0l[k]));
+            v0l[k] = iqk_v_expf(_mm256_mul_ps(two, v0l[k]));
             v0r[k] = _mm256_loadu_ps(x0r + i + 8*k);
-            v0r[k] = v_expf(_mm256_mul_ps(two, v0r[k]));
+            v0r[k] = iqk_v_expf(_mm256_mul_ps(two, v0r[k]));
         }
         for (int k = 0; k < 4; ++k) {
             auto v1 = _mm256_mul_ps(two, _mm256_loadu_ps(x1l + i + 8*k));

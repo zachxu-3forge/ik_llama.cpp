@@ -2286,7 +2286,7 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
 }
 }
 
-bool iqk_fused_delta_net(int head_dim, int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
+extern "C" bool iqk_fused_delta_net(int head_dim, int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
         size_t vnb1, size_t vnb2, size_t vnb3,
         const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
         const float * state_in, float * out_data, float * state_out, float * saved_steps, int state_step_stride, int ith, int nth) {
@@ -2597,7 +2597,7 @@ template <int nrc_y> inline void iqk_mul_f32_f32_r(int n_per_row, int n_rows, si
 #endif
 }
 
-size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor * dst, int nthread) {
+extern "C" size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor * dst, int nthread) {
     auto k = dst->src[0];
     auto q = dst->src[1];
     if (q->ne[2] >= nthread) {
@@ -2635,7 +2635,7 @@ size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor * dst, int nthread
     return size;
 }
 
-bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t barrier, void * barrier_data, int ith, int nth) {
+extern "C" bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t barrier, void * barrier_data, int ith, int nth) {
     if (dst->op != GGML_OP_INDEXER_TOPK) {
         return false;
     }
@@ -3005,6 +3005,9 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
 
 #include "ggml-impl.h"
 
+struct iqk_exact_cols;
+typedef void (*barrier_t)(void *);
+
 extern "C" IQK_API bool iqk_mul_mat(int, long, long, long, int, const void *, long, int, const void *, long, float *, long, int, int) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
@@ -3035,19 +3038,29 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long /*Nx*/, long /*Ny*/, long /*n
     return false;
 }
 
-bool iqk_fused_delta_net(int, int, int, int, int, int,
+extern "C" bool iqk_fused_delta_net(int, int, int, int, int, int,
         size_t, size_t, size_t,
         const float *, const float *, const float *, const float *, const float *,
         const float *, float *, float *, float *, int, int, int) {
     return false;
 }
 
-bool iqk_indexer_topk(struct ggml_tensor *, void *, barrier_t, void *, int, int) {
+extern "C" bool iqk_indexer_topk(struct ggml_tensor *, void *, barrier_t, void *, int, int) {
     return false;
 }
 
-size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor *, int) {
+extern "C" size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor *, int) {
     return 0;
 }
 
 #endif
+
+extern "C" size_t iqk_fa_work_buffer_size(const struct ggml_tensor *, int) {
+    return 0;
+}
+
+extern "C" void iqk_topk_moe(int n_experts, int n_experts_used, int nrows, const float * logits,
+        float * weights, int32_t * ids, int ith, int nth) {
+    (void)n_experts; (void)nrows; (void)logits; (void)weights; (void)ith; (void)nth;
+    for (int i = 0; i < n_experts_used; ++i) ids[i] = i;
+}
