@@ -3055,12 +3055,16 @@ extern "C" size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor *, int)
 
 #endif
 
+#if !(defined(IQK_IMPLEMENT) && defined(GGML_IQK_FLASH_ATTENTION))
 extern "C" size_t iqk_fa_work_buffer_size(const struct ggml_tensor *, int) {
     return 0;
 }
+#endif
 
+#ifndef IQK_IMPLEMENT
 extern "C" void iqk_topk_moe(int n_experts, int n_experts_used, int nrows, const float * logits,
         float * weights, int32_t * ids, int ith, int nth) {
     (void)n_experts; (void)nrows; (void)logits; (void)weights; (void)ith; (void)nth;
     for (int i = 0; i < n_experts_used; ++i) ids[i] = i;
 }
+#endif

@@ -37,6 +37,16 @@ static inline float32x4_t iqk_v_silu(float32x4_t x) {
     for (int i = 0; i < 4; ++i) r[i] = x[i] / (1.0f + expf(-x[i]));
     return r;
 }
+#elif defined(__x86_64__)
+// x86 already provides v_expf/v_silu overloads for the vector types used here
+#if defined(__AVX2__) && defined(__FMA__)
+static inline __m256 iqk_v_expf(__m256 x) { return v_expf(x); }
+static inline __m256 iqk_v_silu(__m256 x) { return v_silu(x); }
+#endif
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+static inline __m512 iqk_v_expf(__m512 x) { return v_expf(x); }
+static inline __m512 iqk_v_silu(__m512 x) { return v_silu(x); }
+#endif
 #endif
 
 bool iqk_has_fancy_simd(void) {
