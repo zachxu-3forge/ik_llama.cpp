@@ -11050,9 +11050,17 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_MISTRAL3:
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_MISTRAL4:
-        case LLM_ARCH_DFLASH:
         case LLM_ARCH_MUSE_GLIMMER:
             return LLAMA_ROPE_TYPE_NORM;
+
+        case LLM_ARCH_DFLASH:
+            // drafts for M-RoPE targets carry rope sections and follow the target's temporal dim;
+            // DSV4 DSpark drafters use DeepSeek-V4's normal RoPE, legacy DFlash backbones are NeoX
+            if (model->hparams.rope_sections[0] || model->hparams.rope_sections[1] ||
+                    model->hparams.rope_sections[2] || model->hparams.rope_sections[3]) {
+                return LLAMA_ROPE_TYPE_MROPE;
+            }
+            return model->hparams.dsv4_hc_mult > 0 ? LLAMA_ROPE_TYPE_NORM : LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_GLM4:
         case LLM_ARCH_BAILINGMOE3:
