@@ -107,6 +107,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
     int32_t n_target_features = 0;
     int32_t cross_ctx = 0;
     bool is_dspark = false;
+    bool draft_causal_attn = true;
     bool is_dsv4_dspark = false;
     bool is_dflash2 = false;
     bool ready = false;
@@ -175,6 +176,15 @@ struct common_speculative_state_dflash : public common_speculative_state {
         mask_token_id = llama_model_dflash_mask_token_id(model_dft);
         n_target_features = llama_model_dflash_n_target_features(model_dft);
         const int32_t n_target_layers = llama_model_dflash_n_target_layers(model_dft);
+
+        // DFlash blocks are denoised jointly: the draft attention is non-causal unless the model
+        // metadata says otherwise. The draft context itself defaults to causal attention.
+        {
+            char buf[16] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.attention.causal", buf, sizeof(buf)) >= 0) {
+                draft_causal_attn = std::strcmp(buf, "true") == 0;
+            }
+        }
 
         if (block_size <= 0 || mask_token_id < 0 || n_target_features <= 0 || n_target_layers <= 0) {
             LOG_ERR("%s: invalid DFlash metadata (block_size=%d, mask_token_id=%d, n_target_features=%d, n_target_layers=%d)\n",
@@ -276,10 +286,12 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
         llama_set_dflash_visible_cross_ctx(ctx_dft, this->cross_ctx);
         llama_set_dflash_dspark(ctx_dft, is_dspark);
-        LOG_INF("%s: DFlash context ready (n_ctx=%d, block_size=%d, query_capacity=%d, active_width=%d, cross_ctx=%d, n_target_features=%d, n_target_layers=%d, target_tap=%s, host_ring=%.2f MiB)\n",
+        llama_set_causal_attn(ctx_dft, draft_causal_attn);
+        LOG_INF("%s: DFlash context ready (n_ctx=%d, block_size=%d, query_capacity=%d, active_width=%d, cross_ctx=%d, n_target_features=%d, n_target_layers=%d, target_tap=%s, causal=%d, host_ring=%.2f MiB)\n",
                 __func__, llama_n_ctx(ctx_dft), block_size, query_capacity, active_width, this->cross_ctx,
                 n_target_features, n_target_layers,
                 llama_model_dflash_target_attn_input(model_dft, model_tgt) ? "attn_input" : "output",
+                draft_causal_attn ? 1 : 0,
                 (double) target_window_ring.size() * sizeof(float) / (1024.0 * 1024.0));
     }
     ~common_speculative_state_dflash() override {
@@ -380,11 +392,11 @@ struct common_speculative_state_dflash : public common_speculative_state {
         batch.n_tokens = 0;
         const bool output_seed_row = is_dspark;
         const bool output_mask_rows = !is_dflash2;
-        // id_last's true position is one past the newest committed feature row
-        // (last_target_pos): seed there, masks follow. Mirrors mainline's
-        // [id_last @ n_past, mask @ n_past+1, ...] block geometry.
+        // id_last has not been fed to the target yet, so its position is one past the newest
+        // committed feature row (last_target_pos) - i.e. n_past, matching mainline's dp.pos0.
+        // Seed the anchor there and let the masks follow: [id_last @ n_past, mask @ n_past+1, ...].
         const llama_pos draft_pos_base = last_target_pos >= 0
-                ? last_target_pos
+                ? last_target_pos + 1
                 : (llama_pos) target_window_rows;
         common_batch_add(batch, id_last, draft_pos_base, { 0 }, output_seed_row);
         for (int32_t i = 1; i < batch_len; ++i) {
