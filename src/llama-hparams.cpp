@@ -2704,6 +2704,7 @@ void llm_load_hparams(
                 const bool dflash_dense = model.arch == LLM_ARCH_DFLASH && !hparams.dflash_dsv4;
                 if (dflash_dense) {
                     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                    ml.get_key(LLM_KV_EMBEDDING_SCALE,             hparams.f_embedding_scale, false);
                     ml.get_key("dflash.block_size", hparams.dflash_block_size);
                     ml.get_key("dflash.conv_kernel_size", hparams.dflash_conv_kernel_size, false);
                     ml.get_key("dflash.conv_group_size",  hparams.dflash_conv_group_size, false);
