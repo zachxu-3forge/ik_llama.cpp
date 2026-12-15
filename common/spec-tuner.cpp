@@ -167,7 +167,7 @@ void spec_tuner::init(common_speculative_type type, const common_params_speculat
         adapt_min     = env_i("LLAMA_SPEC_ADAPT_MIN", 0);
         adapt_hyst    = env_d("LLAMA_SPEC_ADAPT_HYST", 0.02);
         adapt_explore = env_i("LLAMA_SPEC_ADAPT_EXPLORE", 16);
-        adapt_anchor  = env_i("LLAMA_SPEC_ADAPT_ANCHOR", 0);
+        adapt_anchor  = env_i("LLAMA_SPEC_ADAPT_ANCHOR", 1);
         adapt_log     = env_i("LLAMA_SPEC_ADAPT_LOG", 0);
         adapt_ms.assign((size_t) configured_n_max + 1, 0.0);
         adapt_n.assign((size_t) configured_n_max + 1, 0);
@@ -384,7 +384,10 @@ int spec_tuner::select_dflash_adaptive(spec_tuner_coord & coord) {
         best = dmax;
         bestv = V[(size_t) dmax];
         for (int d = dmin; d < dmax; ++d) {
-            if (V[(size_t) d] > V[(size_t) dmax] * (1.0 + adapt_hyst) && V[(size_t) d] > bestv) {
+            // keep the configured max depth unless a shallower depth has enough cost
+            // samples to clearly beat it (avoids switching on a single noisy probe)
+            if (adapt_n[(size_t) d] >= 3 &&
+                    V[(size_t) d] > V[(size_t) dmax] * (1.0 + adapt_hyst) && V[(size_t) d] > bestv) {
                 bestv = V[(size_t) d];
                 best = d;
             }
