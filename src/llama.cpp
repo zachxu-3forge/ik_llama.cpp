@@ -10120,8 +10120,23 @@ struct llama_context * llama_init_from_model(
         const int32_t query_capacity = cparams.dflash_query_capacity > 0
                 ? cparams.dflash_query_capacity
                 : std::max<int32_t>(1, (int32_t) model->hparams.dflash_block_size);
-        const int32_t logical_cross_ctx = std::max<int32_t>(1,
+        int32_t logical_cross_ctx = std::max<int32_t>(1,
                 (int32_t) cparams.n_ctx - query_capacity);
+        {
+            // An all-SWA draft never attends farther back than its sliding window plus the
+            // current block, so there is no point keeping/projecting the full context.
+            const auto & hp = model->hparams;
+            bool all_swa = hp.n_swa > 0 && !hp.swa_layers.empty();
+            for (uint32_t il = 0; all_swa && il < hp.n_layer; ++il) {
+                if (il >= hp.swa_layers.size() || !hp.swa_layers[il]) {
+                    all_swa = false;
+                }
+            }
+            if (all_swa) {
+                logical_cross_ctx = std::min<int32_t>(logical_cross_ctx,
+                        (int32_t) hp.n_swa + query_capacity);
+            }
+        }
         const int32_t physical_cross_ctx = model->dflash_swa_compress_cross_ctx(
                 logical_cross_ctx, cparams.swa_compress);
         ctx->dflash.visible_cross_ctx = physical_cross_ctx;
