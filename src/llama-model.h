@@ -620,6 +620,7 @@ struct llama_model {
     struct ggml_tensor * dspark_markov_w2 = nullptr;
     struct ggml_tensor * dspark_conf_proj = nullptr;
     struct ggml_tensor * dspark_conf_proj_b = nullptr;
+    struct ggml_tensor * dspark_d2t = nullptr; // draft -> target token id map
 
     struct ggml_tensor * output_norm;
     struct ggml_tensor * output_norm_b;

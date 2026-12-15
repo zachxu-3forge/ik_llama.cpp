@@ -76,9 +76,30 @@ ggml_tensor * llm_build_context::build_dspark_logits(
     GGML_ASSERT(input_tokens != nullptr);
     GGML_ASSERT(base_logits->ne[1] == input_tokens->ne[0]);
 
-    const int64_t n_vocab  = base_logits->ne[0];
     const int64_t n_tokens = base_logits->ne[1];
     GGML_ASSERT(n_tokens > 0);
+
+    const bool use_d2t = model.dspark_d2t != nullptr;
+    const int64_t n_vocab_draft = base_logits->ne[0];
+    int64_t n_vocab = n_vocab_draft;
+    if (use_d2t) {
+        GGML_ASSERT(model.dspark_d2t->type == GGML_TYPE_I64 || model.dspark_d2t->type == GGML_TYPE_I32);
+        GGML_ASSERT(model.dspark_d2t->ne[0] == n_vocab_draft);
+        n_vocab = (int64_t) llm.hparams.n_vocab;
+        GGML_ASSERT(n_vocab >= n_vocab_draft);
+
+        // Scatter draft-vocab logits to target token rows; non-draft rows stay -inf.
+        ggml_tensor * full_logits = ggml_fill(
+                ctx0,
+                ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_tokens),
+                -INFINITY);
+        full_logits = ggml_set_rows(
+                ctx0,
+                full_logits,
+                ggml_reshape_3d(ctx0, base_logits, 1, n_vocab_draft, n_tokens),
+                ggml_reshape_3d(ctx0, model.dspark_d2t, n_vocab_draft, 1, 1));
+        base_logits = ggml_reshape_2d(ctx0, full_logits, n_vocab, n_tokens);
+    }
 
     ggml_tensor * previous = ggml_view_1d(ctx0, input_tokens, 1, 0);
     ggml_tensor * chained = nullptr;
@@ -88,6 +109,20 @@ ggml_tensor * llm_build_context::build_dspark_logits(
         ggml_tensor * markov_w1 = ggml_get_rows_ext(
                 ctx0, model.dspark_markov_w1, previous, true, false);
         ggml_tensor * markov_bias = llm_build_mm(model, ctx0, model.dspark_markov_w2, markov_w1);
+        if (use_d2t) {
+            const int64_t bias_vocab = markov_bias->ne[0];
+            GGML_ASSERT(bias_vocab == n_vocab_draft);
+            ggml_tensor * full_bias = ggml_fill(
+                    ctx0,
+                    ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, 1),
+                    0.0f);
+            full_bias = ggml_set_rows(
+                    ctx0,
+                    full_bias,
+                    ggml_reshape_3d(ctx0, markov_bias, 1, bias_vocab, 1),
+                    ggml_reshape_3d(ctx0, model.dspark_d2t, bias_vocab, 1, 1));
+            markov_bias = ggml_reshape_2d(ctx0, full_bias, n_vocab, 1);
+        }
         ggml_tensor * base_row = ggml_view_2d(
                 ctx0,
                 base_logits,

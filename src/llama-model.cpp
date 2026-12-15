@@ -1312,6 +1312,7 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
             { LLM_TENSOR_DSPARK_MARKOV_W1,     "markov_w1" },
             { LLM_TENSOR_DSPARK_MARKOV_W2,     "markov_w2" },
             { LLM_TENSOR_DSPARK_CONF_PROJ,     "conf_proj" },
+            { LLM_TENSOR_D2T,                  "d2t" },
         },
     },
     {
@@ -1362,6 +1363,7 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
             { LLM_TENSOR_DSPARK_MARKOV_W1,     "markov_w1" },
             { LLM_TENSOR_DSPARK_MARKOV_W2,     "markov_w2" },
             { LLM_TENSOR_DSPARK_CONF_PROJ,     "conf_proj" },
+            { LLM_TENSOR_D2T,                  "d2t" },
         },
     },
     {

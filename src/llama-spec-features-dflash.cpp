@@ -193,6 +193,12 @@ int32_t llama_model_dflash_io_mode(
         return LLAMA_DFLASH_IO_MODE_SHARED;
     }
 
+    // Reduced-vocab DSpark drafts share the target token embedding but keep
+    // their own output head (mapped back through d2t).
+    if (draft_model->dspark_d2t != nullptr && shared_tok && !shared_output) {
+        return LLAMA_DFLASH_IO_MODE_SELF_CONTAINED;
+    }
+
     if (!shared_tok && !shared_output) {
         return LLAMA_DFLASH_IO_MODE_SELF_CONTAINED;
     }
@@ -250,10 +256,26 @@ bool llama_model_dflash_io_tensors_match(
     }
 
     const int32_t tok_rows = (int32_t) draft_model->tok_embd->ne[1];
-    return (int32_t) draft_model->tok_embd->ne[0] == n_embd &&
-           (tok_rows == n_vocab || tok_rows == (int32_t) draft_model->hparams.n_vocab_model) &&
-           (int32_t) output->ne[0] == n_embd &&
-           (int32_t) output->ne[1] == n_vocab;
+    if ((int32_t) draft_model->tok_embd->ne[0] != n_embd ||
+            (tok_rows != n_vocab && tok_rows != (int32_t) draft_model->hparams.n_vocab_model) ||
+            (int32_t) output->ne[0] != n_embd) {
+        return false;
+    }
+    if (draft_model->dspark_d2t != nullptr) {
+        const ggml_tensor * d2t = draft_model->dspark_d2t;
+        const ggml_tensor * w1 = draft_model->dspark_markov_w1;
+        const ggml_tensor * w2 = draft_model->dspark_markov_w2;
+        const int32_t draft_vocab = (int32_t) d2t->ne[0];
+        if ((d2t->type != GGML_TYPE_I64 && d2t->type != GGML_TYPE_I32) || draft_vocab <= 0 || draft_vocab > n_vocab ||
+                (int32_t) output->ne[1] != draft_vocab || w1 == nullptr || w2 == nullptr ||
+                w1->ne[0] != w2->ne[0] || (int32_t) w1->ne[1] != n_vocab ||
+                (int32_t) w2->ne[1] != draft_vocab) {
+            return false;
+        }
+    } else if ((int32_t) output->ne[1] != n_vocab) {
+        return false;
+    }
+    return true;
 }
 
 bool llama_model_share_dflash_io_tensors(

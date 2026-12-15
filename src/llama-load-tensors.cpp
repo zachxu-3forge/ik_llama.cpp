@@ -3491,10 +3491,36 @@ bool create_tensors_helper::create_dflash_tensors(const LLM_TN & tn) {
 
     const bool use_split_ctx = model.split_mode == LLAMA_SPLIT_MODE_GRAPH;
 
+    const ggml_tensor * d2t_meta = ml.get_tensor_meta("d2t");
+    const ggml_tensor * markov_w1_meta = ml.get_tensor_meta("markov_w1.weight");
+    const ggml_tensor * markov_w2_meta = ml.get_tensor_meta("markov_w2.weight");
+    const bool dspark_reduced_vocab = d2t_meta != nullptr;
+    int64_t n_vocab_out = n_vocab;
+    if (dspark_reduced_vocab) {
+        if (ggml_n_dims(d2t_meta) != 1 || d2t_meta->ne[0] <= 0) {
+            throw std::runtime_error("dspark: d2t must be a non-empty 1-D tensor");
+        }
+        if (d2t_meta->type != GGML_TYPE_I64 && d2t_meta->type != GGML_TYPE_I32) {
+            throw std::runtime_error("dspark: d2t must be an integer tensor");
+        }
+        if (markov_w1_meta == nullptr || markov_w2_meta == nullptr) {
+            throw std::runtime_error("dspark: d2t requires markov_w1.weight and markov_w2.weight");
+        }
+        n_vocab_out = d2t_meta->ne[0];
+        if (markov_w1_meta->ne[1] != (int64_t) n_vocab) {
+            throw std::runtime_error(format("dspark: markov_w1.weight rows %lld do not match target vocab %lld",
+                    (long long) markov_w1_meta->ne[1], (long long) n_vocab));
+        }
+        if (markov_w2_meta->ne[1] != n_vocab_out) {
+            throw std::runtime_error(format("dspark: markov_w2.weight rows %lld do not match d2t length %lld",
+                    (long long) markov_w2_meta->ne[1], (long long) n_vocab_out));
+        }
+    }
+
     model.tok_embd = create_tensor(ctx_input, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_NOT_REQUIRED);
     model.output_norm = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
-    model.output = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_NOT_REQUIRED);
-    auto output_extra = create_tensor(ctx_output, "output_extra.weight", {n_embd, n_vocab}, llama_model_loader::TENSOR_NOT_REQUIRED);
+    model.output = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab_out}, llama_model_loader::TENSOR_NOT_REQUIRED);
+    auto output_extra = create_tensor(ctx_output, "output_extra.weight", {n_embd, n_vocab_out}, llama_model_loader::TENSOR_NOT_REQUIRED);
     if (output_extra != nullptr) {
         model.output = output_extra;
     }
@@ -3505,14 +3531,17 @@ bool create_tensors_helper::create_dflash_tensors(const LLM_TN & tn) {
     model.dflash_fc = create_tensor(ctx_output, tn(LLM_TENSOR_DFLASH_FC, "weight"), {(int64_t) hparams.dflash_n_target_features, n_embd}, 0);
     model.dflash_hidden_norm = create_tensor(ctx_output, tn(LLM_TENSOR_DFLASH_HIDDEN_NORM, "weight"), {n_embd}, 0);
 
-    const ggml_tensor * markov_w1_meta = ml.get_tensor_meta("markov_w1.weight");
+    if (dspark_reduced_vocab) {
+        model.dspark_d2t = create_tensor(ctx_output, tn(LLM_TENSOR_D2T), {n_vocab_out}, 0);
+    }
+
     if (markov_w1_meta != nullptr) {
         const int64_t markov_rank = markov_w1_meta->ne[0];
         model.dspark_markov_w1 = create_tensor(
                 ctx_output, tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), {markov_rank, n_vocab},
                 llama_model_loader::TENSOR_NOT_REQUIRED);
         model.dspark_markov_w2 = create_tensor(
-                ctx_output, tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), {markov_rank, n_vocab},
+                ctx_output, tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), {markov_rank, n_vocab_out},
                 llama_model_loader::TENSOR_NOT_REQUIRED);
         model.dspark_conf_proj = create_tensor(
                 ctx_output, tn(LLM_TENSOR_DSPARK_CONF_PROJ, "weight"), {n_embd + markov_rank, 1},
