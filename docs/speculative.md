@@ -177,6 +177,8 @@ Examples:
 
 Autotunes the active stage parameters and reports the best configuration back as a canonical `--spec-type ...` snippet.
 
+For DFlash on CPU, see [Gemma4 / Nemotron 3.5 Bolt with DFlash on CPU](development/nemotron-dflash-cpu.md) for the recommended invocation, quantization recipe, and the `LLAMA_SPEC_ADAPT*` / `LLAMA_RESUME*` / `IQK_FA_CANONICAL` switches.
+
 ## Statistics
 Each speculative decoding implementation prints statistics.
 
