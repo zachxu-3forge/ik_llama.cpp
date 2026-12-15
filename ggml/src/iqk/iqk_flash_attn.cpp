@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 #include <cstdint>
 #include <cstring>
@@ -20,6 +21,16 @@
 #include <unordered_set>
 
 namespace {
+// Canonical GQA attention: same visible range and split-K chunks for decode (1 token)
+// and verify (2..8 tokens), so a verify row matches the plain decode row at that position.
+static bool iqk_fa_canonical(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * e = getenv("IQK_FA_CANONICAL");
+        enabled = e ? atoi(e) != 0 : 1;
+    }
+    return enabled > 0;
+}
 inline uint32_t simple_gcd(uint32_t a, uint32_t b) {
     while (a != b) {
         if (a > b) a -= b;
@@ -258,7 +269,8 @@ extern "C" size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nt
     // multi-token GQA split-K (2..8 query tokens), must match iqk_flash_attn_noalibi
     if (!dst->src[6] && Q->ne[1] >= 2 && Q->ne[1] <= 8 && Q->ne[3] == 1 && rk2 > 1 && Q->ne[2]/V->ne[2] == rk2 &&
         K->ne[2] > 1 && nth >= 1 && K->ne[1]/32 > 1) {
-        const int max_nk = iqk_fa_split_k_max_nk(ggml_row_size(K->type, K->ne[0]) + ggml_row_size(V->type, V->ne[0]));
+        const int max_nk = iqk_fa_canonical() ? 0
+            : iqk_fa_split_k_max_nk(ggml_row_size(K->type, K->ne[0]) + ggml_row_size(V->type, V->ne[0]));
         int nstep_k = iqk_fa_split_k_max_steps(K->ne[1], K->ne[2], nth, max_nk);
         size_t result_size = (V->ne[0] + 16)*rk2*sizeof(float)*Q->ne[1];
         return size + nstep_k*result_size;
@@ -516,10 +528,15 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
         GGML_ABORT("Fatal error");
     }
 
+    const bool canonical = iqk_fa_canonical();
+    const bool canonical_gqa = canonical && neq3 == 1 && neq2 > nek2 && neq2 % nek2 == 0 && nek2 > 1 && neq1 <= 8;
+
     auto key_positions = pos_k ? (const int32_t *)pos_k->data : nullptr;
     if (n_swa > 0 && mask) {
         constexpr int kMinBatch = 256;
-        int ntokens = std::max(kMinBatch, neq1 + kMinBatch - 2);
+        int ntokens = canonical_gqa
+            ? std::max(kMinBatch, 8 + kMinBatch - 2)
+            : std::max(kMinBatch, neq1 + kMinBatch - 2);
         int nblock  = (ntokens + n_swa + kMinBatch - 1)/kMinBatch;
         int first   = nek1 - nblock*kMinBatch;
         if (first > 0) {
@@ -537,7 +554,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     int rv3 = neq3/nev3;
 
     int first_k = 0, last_k = nek1;
-    if (neq3 == 1 && rk2 > 1 && neq1 == 1 && (nek1 > 256 || rs) && mask) {
+    if (!canonical_gqa && neq3 == 1 && rk2 > 1 && neq1 == 1 && (nek1 > 256 || rs) && mask) {
         // This is a quick hack for SWA models.
         // Given that the mask is the same for all layers, ideally we should determine the
         // cache bounds once, and reuse for the whole graph. But even with this simple hack
@@ -750,7 +767,8 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     if (!rs && neq3 == 1 && rk2 > 1 && rk2 == rv2 && neq1 >= 2 && neq1 <= 8 && nek2 > 1 && nek1/32 > 1 && nth >= 1) {
         const size_t result_size_tok = (Dv + 16)*rk2*sizeof(float);
         const size_t result_size     = result_size_tok*neq1;
-        const int max_nk = iqk_fa_split_k_max_nk(ggml_row_size(ggml_type(int_type_k_in), Dk) + ggml_row_size(ggml_type(int_type_v), Dv));
+        const int max_nk = canonical ? 0
+            : iqk_fa_split_k_max_nk(ggml_row_size(ggml_type(int_type_k_in), Dk) + ggml_row_size(ggml_type(int_type_v), Dv));
         const int nk  = iqk_fa_split_k_chunk(nek1, nek2, nth, max_nk);
         int nkk = (nek1 + nk - 1)/nk;
         int nstep_k = nek2*nkk;
