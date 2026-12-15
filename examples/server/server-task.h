@@ -386,6 +386,9 @@ struct server_prompt_checkpoint {
     // the checkpoint taken at the end of the prompt; kept while another entry can be evicted instead
     bool prompt_end = false;
 
+    // why it was made (resume cost model): 0 = other, 1 = end, 2 = signature, 3 = prefix
+    int kind = 0;
+
     std::vector<uint8_t> data;
 
     // disk-spill location when data was offloaded (empty = resident / no spill)

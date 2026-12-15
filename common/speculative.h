@@ -266,6 +266,10 @@ llama_context * common_speculative_get_companion_ctx(common_speculative * spec);
 // the draft, MTP and DFlash contexts that the stages of spec own
 std::vector<const llama_context *> common_speculative_get_draft_contexts(const common_speculative * spec);
 
+// DFlash host-side draft state (target feature window) save/restore for prefix resume
+bool common_speculative_get_state(const common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & out);
+bool common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & in);
+
 int32_t common_speculative_on_target_seq_batch(
     common_speculative * spec,
     llama_context * ctx,

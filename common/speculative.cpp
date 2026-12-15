@@ -2990,6 +2990,30 @@ static const common_speculative_state_dflash * common_speculative_get_dflash_sta
     return common_speculative_get_dflash_state(const_cast<common_speculative *>(spec));
 }
 
+bool common_speculative_get_state(const common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & out) {
+    GGML_UNUSED(seq_id);
+    if (spec == nullptr) {
+        return false;
+    }
+    auto * state = common_speculative_get_dflash_state(const_cast<common_speculative *>(spec));
+    if (state == nullptr) {
+        return false;
+    }
+    return dflash_save_state(*state, out);
+}
+
+bool common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & in) {
+    GGML_UNUSED(seq_id);
+    if (spec == nullptr) {
+        return false;
+    }
+    auto * state = common_speculative_get_dflash_state(spec);
+    if (state == nullptr) {
+        return false;
+    }
+    return dflash_load_state(*state, in);
+}
+
 static int32_t common_speculative_feature_width(const common_speculative * spec) {
     if (const auto * dflash_state = common_speculative_get_dflash_state(spec); dflash_state != nullptr) {
         return dflash_state->n_target_features;

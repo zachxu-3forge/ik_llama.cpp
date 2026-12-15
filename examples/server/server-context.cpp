@@ -18,6 +18,329 @@
 #include <regex>
 #include <exception>
 #include <unordered_map>
+#include <algorithm>
+#include <deque>
+
+// ---- resume support: divergence checkpoints, cost-aware pool, shared prefix states ----
+// LLAMA_RESUME=0 disables all of it. LLAMA_RESUME_DIR=<dir> enables disk prefix states
+// (LLAMA_RESUME_DIR_MAX files, default 12); LLAMA_RESUME_PREFIX_ONLY=1 uses only the disk
+// prefix state when context checkpoints are disabled.
+#include <fcntl.h>
+#if defined(__linux__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
+
+enum rsm_kind {
+    RSM_KIND_OTHER  = 0,
+    RSM_KIND_END    = 1,
+    RSM_KIND_SIG    = 2,
+    RSM_KIND_PREFIX = 3,
+    RSM_KIND_COUNT
+};
+
+static const char * rsm_kind_name(int k) {
+    switch (k) {
+        case RSM_KIND_OTHER:  return "other";
+        case RSM_KIND_END:    return "end";
+        case RSM_KIND_SIG:    return "signature";
+        case RSM_KIND_PREFIX: return "prefix";
+        default:              return "?";
+    }
+}
+
+static constexpr int RSM_SIG_LEN  = 4;
+static constexpr int RSM_MAX_SIGS = 4;
+
+struct rsm_sig {
+    llama_tokens toks;
+    int64_t used = 0;
+};
+struct rsm_recent_prompt {
+    llama_seq_id slot_id = -1;
+    llama_tokens tokens;
+};
+
+static struct {
+    int on = -1;
+    std::string dir;
+    int max_files = 12;
+    bool prefix_only = false;
+    std::vector<rsm_sig> sigs;
+    int64_t clock = 0;
+    double hits[RSM_KIND_COUNT]  = { 0 };
+    double tries[RSM_KIND_COUNT] = { 0 };
+    std::deque<rsm_recent_prompt> recent;
+    uint64_t env_hash = 0;
+} rsm;
+
+static bool rsm_on() {
+    if (rsm.on < 0) {
+        const char * e = getenv("LLAMA_RESUME");
+        rsm.on = !(e && atoi(e) == 0);
+        const char * d = getenv("LLAMA_RESUME_DIR");
+        if (rsm.on && d && *d) {
+            std::error_code ec;
+            std::filesystem::create_directories(d, ec);
+            if (!ec) {
+                rsm.dir = d;
+            }
+        }
+        const char * m = getenv("LLAMA_RESUME_DIR_MAX");
+        if (m) {
+            rsm.max_files = std::max(1, atoi(m));
+        }
+        const char * p = getenv("LLAMA_RESUME_PREFIX_ONLY");
+        rsm.prefix_only = p && atoi(p) != 0;
+    }
+    return rsm.on == 1;
+}
+
+static bool rsm_prefix_only() {
+    return rsm_on() && rsm.prefix_only && !rsm.dir.empty();
+}
+
+// resume rate of a kind: observed (hits, tries) plus a prior worth 2 tries
+static double rsm_rate(int kind) {
+    static const double prior[RSM_KIND_COUNT] = { 0.2, 0.5, 0.9, 0.9 };
+    if (kind < 0 || kind >= RSM_KIND_COUNT) kind = RSM_KIND_OTHER;
+    return (rsm.hits[kind] + 2.0 * prior[kind]) / (rsm.tries[kind] + 2.0);
+}
+
+static double rsm_value(int kind, int64_t n_tokens) {
+    return rsm_rate(kind) * (double) std::max<int64_t>(0, n_tokens);
+}
+
+static uint64_t rsm_fnv(uint64_t h, const void * p, size_t n) {
+    const uint8_t * b = (const uint8_t *) p;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t rsm_hash_tokens(const llama_tokens & tokens, uint64_t salt) {
+    uint64_t h = 1469598103934665603ULL;
+    for (llama_token t : tokens) {
+        h = rsm_fnv(h, &t, sizeof(t));
+    }
+    h ^= (uint64_t) tokens.size();
+    h *= 1099511628211ULL;
+    return h ^ salt;
+}
+
+#if !defined(_WIN32)
+extern char ** environ;
+#endif
+
+static std::string rsm_env_desc(const gpt_params & params, bool has_dft) {
+    std::error_code ec;
+    const std::string & model_path = params.model;
+    std::string d = "model=" + model_path;
+    if (!model_path.empty()) {
+        const auto sz = std::filesystem::file_size(model_path, ec);
+        if (!ec) d += " size=" + std::to_string((unsigned long long) sz);
+        ec.clear();
+        const auto mt = std::filesystem::last_write_time(model_path, ec).time_since_epoch().count();
+        d += " mtime=" + (ec ? std::string("unavailable") : std::to_string((long long) mt));
+        ec.clear();
+        std::ifstream f(model_path, std::ios::binary);
+        if (f) {
+            std::vector<char> head(1 << 20);
+            f.read(head.data(), (std::streamsize) head.size());
+            char b[32];
+            snprintf(b, sizeof(b), "%016llx", (unsigned long long) rsm_fnv(1469598103934665603ULL, head.data(), (size_t) f.gcount()));
+            d += std::string(" head=") + b;
+        }
+    }
+#if defined(__linux__)
+    {
+        ec.clear();
+        const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (!ec) {
+            const auto sz = std::filesystem::file_size(exe, ec);
+            const auto mt = std::filesystem::last_write_time(exe, ec).time_since_epoch().count();
+            d += " exe=" + std::to_string((unsigned long long) sz) + "@" + std::to_string((long long) mt);
+        }
+    }
+#endif
+    d += " ctk=" + params.cache_type_k + " ctv=" + params.cache_type_v;
+    d += " fa=" + std::to_string(params.flash_attn ? 1 : 0);
+    d += " swac=" + std::to_string(params.swa_compress ? 1 : 0);
+    d += " dft=" + std::to_string(has_dft ? 1 : 0);
+    std::vector<std::string> env;
+#if !defined(_WIN32)
+    if (!rsm.dir.empty()) {
+        for (char ** e = environ; e && *e; ++e) {
+            const std::string kv = *e;
+            if ((kv.rfind("GGML_", 0) == 0 || kv.rfind("LLAMA_", 0) == 0) && kv.rfind("LLAMA_RESUME", 0) != 0) {
+                env.push_back(kv);
+            }
+        }
+    }
+#endif
+    std::sort(env.begin(), env.end());
+    for (const auto & kv : env) d += " " + kv;
+    return d;
+}
+
+static std::string rsm_path(uint64_t h, const char * ext) {
+    char b[80];
+    snprintf(b, sizeof(b), "/prefix-%016llx.%s", (unsigned long long) h, ext);
+    return rsm.dir + b;
+}
+
+static void rsm_drop_cache(const std::string & path) {
+#if defined(__linux__)
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        fdatasync(fd);
+        posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        close(fd);
+    }
+#else
+    (void) path;
+#endif
+}
+
+// seal a file with a 16-byte trailer (magic + payload length); truncated files are rejected
+static const char RSM_SEAL[8] = { 'R', 'S', 'M', 'S', 'E', 'A', 'L', '1' };
+static bool rsm_seal(const std::string & path, uint64_t n) {
+    std::error_code ec;
+    if (n == 0 || std::filesystem::file_size(path, ec) != n || ec) return false;
+    std::ofstream f(path, std::ios::binary | std::ios::app);
+    f.write(RSM_SEAL, sizeof(RSM_SEAL));
+    f.write((const char *) &n, sizeof(n));
+    f.flush();
+    return (bool) f;
+}
+
+static bool rsm_sealed(const std::string & path) {
+    std::error_code ec;
+    const uint64_t sz = std::filesystem::file_size(path, ec);
+    if (ec || sz < 16) return false;
+    std::ifstream f(path, std::ios::binary);
+    f.seekg((std::streamoff) (sz - 16));
+    char m[sizeof(RSM_SEAL)];
+    uint64_t n = 0;
+    f.read(m, sizeof(m));
+    f.read((char *) &n, sizeof(n));
+    return f && std::equal(m, m + sizeof(m), RSM_SEAL) && n == sz - 16;
+}
+
+static constexpr uint32_t RSM_META_MAGIC = 0x52534D4D; // "RSMM"
+static constexpr uint32_t RSM_META_VERSION = 1;
+
+static bool rsm_write_meta(const std::string & path, const llama_tokens & tokens, uint64_t sys_hash, uint64_t env_hash) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    const uint32_t magic = RSM_META_MAGIC;
+    const uint32_t version = RSM_META_VERSION;
+    const uint32_t n = (uint32_t) tokens.size();
+    f.write((const char *) &magic, sizeof(magic));
+    f.write((const char *) &version, sizeof(version));
+    f.write((const char *) &n, sizeof(n));
+    f.write((const char *) &sys_hash, sizeof(sys_hash));
+    f.write((const char *) &env_hash, sizeof(env_hash));
+    f.write((const char *) tokens.data(), (std::streamsize) (sizeof(llama_token) * tokens.size()));
+    f.flush();
+    return (bool) f;
+}
+
+static bool rsm_read_meta(const std::string & path, llama_tokens & tokens, uint64_t & sys_hash, uint64_t & env_hash) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    uint32_t magic = 0, version = 0, n = 0;
+    if (!f.read((char *) &magic, sizeof(magic)) || magic != RSM_META_MAGIC) return false;
+    if (!f.read((char *) &version, sizeof(version)) || version != RSM_META_VERSION) return false;
+    if (!f.read((char *) &n, sizeof(n)) || n == 0 || n > (1u << 24)) return false;
+    if (!f.read((char *) &sys_hash, sizeof(sys_hash))) return false;
+    if (!f.read((char *) &env_hash, sizeof(env_hash))) return false;
+    tokens.resize(n);
+    if (!f.read((char *) tokens.data(), (std::streamsize) (sizeof(llama_token) * n))) return false;
+    return true;
+}
+
+static bool rsm_read_bytes(const std::string & path, std::vector<uint8_t> & out, size_t * payload_size = nullptr) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    size_t n = out.size();
+    if (n >= sizeof(RSM_SEAL) + sizeof(uint64_t)) {
+        char m[sizeof(RSM_SEAL)];
+        uint64_t len = 0;
+        std::memcpy(m, out.data() + n - sizeof(RSM_SEAL) - sizeof(uint64_t), sizeof(RSM_SEAL));
+        std::memcpy(&len, out.data() + n - sizeof(uint64_t), sizeof(uint64_t));
+        if (std::equal(m, m + sizeof(m), RSM_SEAL) && len == n - sizeof(RSM_SEAL) - sizeof(uint64_t)) {
+            n = (size_t) len;
+        }
+    }
+    if (payload_size) *payload_size = n;
+    return true;
+}
+
+static bool rsm_load_state_payload(
+        llama_context * ctx, const std::string & path, llama_seq_id seq_id,
+        const llama_tokens & expected, std::vector<uint8_t> & bytes, size_t & payload_size) {
+    if (!rsm_read_bytes(path, bytes, &payload_size)) return false;
+    if (payload_size < 12) return false;
+    uint32_t magic = 0, version = 0, n_tokens = 0;
+    std::memcpy(&magic, bytes.data() + 0, 4);
+    std::memcpy(&version, bytes.data() + 4, 4);
+    std::memcpy(&n_tokens, bytes.data() + 8, 4);
+    if (magic != LLAMA_STATE_SEQ_MAGIC || version != LLAMA_STATE_SEQ_VERSION) return false;
+    if (n_tokens != expected.size()) return false;
+    const size_t header = 12 + (size_t) n_tokens * sizeof(llama_token);
+    if (payload_size < header) return false;
+    if (n_tokens > 0 && std::memcmp(bytes.data() + 12, expected.data(), (size_t) n_tokens * sizeof(llama_token)) != 0) {
+        return false;
+    }
+    const size_t state_len = payload_size - header;
+    llama_kv_cache_seq_rm(ctx, seq_id, -1, -1);
+    const size_t nread = llama_state_seq_set_data(ctx, bytes.data() + header, state_len, seq_id, 0);
+    return nread == state_len;
+}
+
+static void rsm_prune() {
+    if (rsm.dir.empty()) return;
+    std::error_code ec;
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
+    for (const auto & e : std::filesystem::directory_iterator(rsm.dir, ec)) {
+        if (ec) break;
+        const auto name = e.path().filename().string();
+        if (name.rfind("prefix-", 0) == 0 && e.path().extension() == ".tgt") {
+            files.emplace_back(std::filesystem::last_write_time(e.path(), ec), e.path());
+        }
+    }
+    if ((int) files.size() <= rsm.max_files) return;
+    std::sort(files.begin(), files.end());
+    for (size_t i = 0; i + (size_t) rsm.max_files < files.size(); ++i) {
+        auto p = files[i].second;
+        for (const char * ext : { ".tgt", ".spec", ".meta" }) {
+            p.replace_extension(ext);
+            std::filesystem::remove(p, ec);
+        }
+    }
+}
+
+static void rsm_add_recent(llama_seq_id slot_id, const llama_tokens & tokens) {
+    if (tokens.empty()) return;
+    if (!rsm.recent.empty() && rsm.recent.back().tokens == tokens) return;
+    rsm_recent_prompt e;
+    e.slot_id = slot_id;
+    e.tokens = tokens;
+    rsm.recent.push_back(std::move(e));
+    while (rsm.recent.size() > 32) {
+        rsm.recent.pop_front();
+    }
+}
+
+static int32_t rsm_lcp(const llama_tokens & a, const llama_tokens & b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return (int32_t) i;
+}
 
 // scratch buffer for the text history without media positions (the main loop is single-threaded)
 static std::vector<llama_token> spec_text_scratch;
@@ -604,7 +927,11 @@ void server_slot::reset() {
     checkpoint_pos = -1;
     image_just_processed = false;
     do_checkpoint = false;
+    checkpoint_kind = 0;
     do_rewind_chekpoint = false;
+    rsm_points.clear();
+    rsm_prefix = -1;
+    rsm_do_save_prefix = false;
     if (spec != nullptr) {
         common_speculative_clear_sequence(spec, id);
     }
@@ -3968,7 +4295,10 @@ void server_context::apply_checkpoint(server_slot & slot) {
                     drop = (int32_t) pfx.first != n_c;
                 }
                 if (drop) {
-                    SLT_WRN(slot, "dropping invalid context checkpoint (pos_min = %d, pos_max = %d)\n", ck->pos_min, ck->pos_max);
+                    if (rsm_on()) {
+                        rsm.tries[std::max(0, std::min(ck->kind, (int) RSM_KIND_COUNT - 1))] += 1.0;
+                    }
+                    SLT_WRN(slot, "dropping invalid context checkpoint (pos_min = %d, pos_max = %d, kind = %s)\n", ck->pos_min, ck->pos_max, rsm_kind_name(ck->kind));
                     ck = drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, ck);
                 } else {
                     ++ck;
@@ -4019,6 +4349,13 @@ void server_context::apply_checkpoint(server_slot & slot) {
                 }
 
                 if (!do_reset) {
+                    if (rsm_on()) {
+                        const int k = std::max(0, std::min(it->kind, (int) RSM_KIND_COUNT - 1));
+                        rsm.hits[k] += 1.0;
+                        rsm.tries[k] += 1.0;
+                        SLT_INF(slot, "resume: restored the %s state at %" PRId64 " (common prefix %d; resume rate now %.2f)\n",
+                                rsm_kind_name(k), it->n_tokens, slot.n_past, rsm_rate(k));
+                    }
                     // continue after the last checkpoint token
                     pos_next = std::min(pos_next, it->pos_max + 1);
                     slot.n_past = slot.cache_tokens.size_up_to_pos(std::max<llama_pos>(0, pos_next - pos_base));
@@ -4070,7 +4407,10 @@ void server_context::apply_checkpoint(server_slot & slot) {
         // Never spill invalidated checkpoints.
         for (auto it = slot.server_cached_prompt.checkpoints.begin(); it != slot.server_cached_prompt.checkpoints.end();) {
             if (it->pos_max >= pos_next) {
-                SLT_WRN(slot, "dropping invalidated context checkpoint (pos_min = %d, pos_max = %d)\n", it->pos_min, it->pos_max);
+                if (rsm_on()) {
+                    rsm.tries[std::max(0, std::min(it->kind, (int) RSM_KIND_COUNT - 1))] += 1.0;
+                }
+                SLT_WRN(slot, "dropping invalidated context checkpoint (pos_min = %d, pos_max = %d, kind = %s)\n", it->pos_min, it->pos_max, rsm_kind_name(it->kind));
                 it = drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, it);
             } else {
                 ++it;
@@ -4150,7 +4490,26 @@ static std::list<server_prompt_checkpoint>::iterator evict_checkpoint_by_varianc
 // avoid evicting prompt-end if possible
 static std::list<server_prompt_checkpoint>::iterator select_checkpoint_victim(
         std::list<server_prompt_checkpoint> & ckpts, bool use_variance, bool resident_only) {
+    const bool cost_aware = rsm_on();
     auto pick = [&](bool keep_prompt_end) {
+        if (cost_aware) {
+            auto best = ckpts.end();
+            double best_value = 1e30;
+            for (auto it = ckpts.begin(); it != ckpts.end(); ++it) {
+                if (resident_only && it->data.empty()) {
+                    continue;
+                }
+                if (keep_prompt_end && it->prompt_end) {
+                    continue;
+                }
+                const double v = rsm_value(it->kind, it->n_tokens);
+                if (v < best_value) {
+                    best_value = v;
+                    best = it;
+                }
+            }
+            return best;
+        }
         if (use_variance) {
             return evict_checkpoint_by_variance(ckpts, resident_only, keep_prompt_end);
         }
@@ -4206,24 +4565,54 @@ static void enforce_checkpoint_memory(server_slot & slot, int cap_total, int ram
     }
 }
 
-bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
+bool server_context::create_checkpoint(server_slot & slot, bool prompt_end, int kind) {
     bool do_checkpoint = !slot.image_just_processed;
     int32_t pos_min = llama_kv_cache_seq_pos_min(slot.ctx, slot.id);
     const auto pos_max = llama_kv_cache_seq_pos_max(slot.ctx, slot.id);
+    const int64_t n_tokens_cur = slot.cache_tokens.n_tokens();
 
     // no need for empty or small checkpoints
-    do_checkpoint = do_checkpoint && (pos_min >= 0 && slot.cache_tokens.n_tokens() >= 64);
+    do_checkpoint = do_checkpoint && (pos_min >= 0 && n_tokens_cur >= 64);
 
     // no need to create checkpoints that are too close together
-    do_checkpoint = do_checkpoint && (slot.server_cached_prompt.checkpoints.empty() || slot.cache_tokens.n_tokens() > slot.server_cached_prompt.checkpoints.back().n_tokens);
+    do_checkpoint = do_checkpoint && (slot.server_cached_prompt.checkpoints.empty() || n_tokens_cur > slot.server_cached_prompt.checkpoints.back().n_tokens);
 
-    if (do_checkpoint) {
-        const int64_t t_start = ggml_time_us();
-        if (prompt_end) {
-            for (auto & ckpt : slot.server_cached_prompt.checkpoints) {
-                ckpt.prompt_end = false;
+    if (do_checkpoint && prompt_end) {
+        for (auto & ckpt : slot.server_cached_prompt.checkpoints) {
+            ckpt.prompt_end = false;
+        }
+    }
+
+    if (do_checkpoint && rsm_on()) {
+        // cost-aware pool: worth = rate(kind) * prompt tokens saved; replace the least useful
+        // checkpoint, and skip a new checkpoint worth less than every kept one.
+        const double v_new = rsm_value(kind, n_tokens_cur);
+        for (auto it = slot.server_cached_prompt.checkpoints.begin(); it != slot.server_cached_prompt.checkpoints.end(); ) {
+            if (it->n_tokens == n_tokens_cur) {
+                it = drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, it);
+            } else {
+                ++it;
             }
         }
+        while (!slot.server_cached_prompt.checkpoints.empty() &&
+               slot.server_cached_prompt.checkpoints.size() >= (size_t) params_base.ctx_checkpoints_n) {
+            auto victim = std::min_element(slot.server_cached_prompt.checkpoints.begin(), slot.server_cached_prompt.checkpoints.end(),
+                    [](const server_prompt_checkpoint & a, const server_prompt_checkpoint & b) {
+                        return rsm_value(a.kind, a.n_tokens) < rsm_value(b.kind, b.n_tokens);
+                    });
+            const double v_old = rsm_value(victim->kind, victim->n_tokens);
+            if (v_old > v_new) {
+                SLT_INF(slot, "resume: not keeping a %s state at %" PRId64 " (worth %.0f < %.0f of old %s state at %" PRId64 ")\n",
+                        rsm_kind_name(kind), n_tokens_cur, v_new, v_old, rsm_kind_name(victim->kind), victim->n_tokens);
+                return false;
+            }
+            SLT_INF(slot, "resume: replacing the %s state at %" PRId64 " (worth %.0f) by a %s state at %" PRId64 " (worth %.0f)\n",
+                    rsm_kind_name(victim->kind), victim->n_tokens, v_old, rsm_kind_name(kind), n_tokens_cur, v_new);
+            drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, victim);
+        }
+    }
+
+    if (do_checkpoint && !rsm_on()) {
         while (slot.server_cached_prompt.checkpoints.size() >= (size_t)params_base.ctx_checkpoints_n) {
             // make room for the new checkpoint, if needed
             const bool use_variance = params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
@@ -4237,20 +4626,312 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
                 cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024);
             drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, it);
         }
+    }
 
+    if (do_checkpoint) {
+        const int64_t t_start = ggml_time_us();
         auto & cur = slot.server_cached_prompt.checkpoints.emplace_back();
-        server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), pos_min, pos_max);
+        server_prompt_checkpoint_update(cur, ctx, slot.id, n_tokens_cur, pos_min, pos_max);
         cur.prompt_end = prompt_end;
+        cur.kind = kind;
         slot.checkpoint_pos = pos_max;
 
-        SLT_WRN(slot, "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, took %.2f ms)\n",
-            (int)slot.server_cached_prompt.checkpoints.size(), params_base.ctx_checkpoints_n, cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024,
+        SLT_WRN(slot, "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", kind = %s, size = %.3f MiB, took %.2f ms)\n",
+            (int)slot.server_cached_prompt.checkpoints.size(), params_base.ctx_checkpoints_n, cur.pos_min, cur.pos_max, cur.n_tokens, rsm_kind_name(kind), (float)cur.data.size() / 1024 / 1024,
             (ggml_time_us() - t_start) / 1000.0);
         enforce_checkpoint_memory(slot, params_base.ctx_checkpoints_n,
             params_base.ctx_checkpoint_ram_live, params_base.ctx_checkpoint_spill_dir,
             params_base.ctx_checkpoint_eviction);
     }
     return do_checkpoint;
+}
+
+void server_context::rsm_task_start(server_slot & slot, int32_t & n_past, int32_t & n_past_prompt) {
+    if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
+        return;
+    }
+    if (!rsm_on()) {
+        return;
+    }
+    if (slot.prompt_tokens.has_mtmd_data()) {
+        return;
+    }
+    const llama_tokens in = slot.prompt_tokens.tokens_data();
+    const int32_t n_new = (int32_t) in.size();
+    if (n_new <= 0) {
+        return;
+    }
+
+    // (a) learn from a request that diverged inside the previous prompt on this slot
+    const rsm_recent_prompt * prev_same = nullptr;
+    for (auto it = rsm.recent.rbegin(); it != rsm.recent.rend(); ++it) {
+        if (it->slot_id == slot.id) {
+            prev_same = &*it;
+            break;
+        }
+    }
+    if (slot.params.cache_prompt && prev_same && n_past > 0 &&
+            n_past < (int32_t) prev_same->tokens.size() &&
+            n_past + 1 + RSM_SIG_LEN <= (int32_t) prev_same->tokens.size()) {
+        llama_tokens sig(prev_same->tokens.begin() + n_past + 1,
+                         prev_same->tokens.begin() + n_past + 1 + RSM_SIG_LEN);
+        if (std::none_of(sig.begin(), sig.end(), [](llama_token t) { return t == LLAMA_TOKEN_NULL; })) {
+            auto it = std::find_if(rsm.sigs.begin(), rsm.sigs.end(), [&](const rsm_sig & s) { return s.toks == sig; });
+            const bool fresh = it == rsm.sigs.end();
+            if (fresh) {
+                if ((int) rsm.sigs.size() >= RSM_MAX_SIGS) {
+                    rsm.sigs.erase(std::min_element(rsm.sigs.begin(), rsm.sigs.end(),
+                            [](const rsm_sig & a, const rsm_sig & b) { return a.used < b.used; }));
+                }
+                rsm.sigs.push_back({ sig, ++rsm.clock });
+            } else {
+                it->used = ++rsm.clock;
+            }
+            SLT_INF(slot, "resume: diverged at %d of %d cached tokens (previous prompt %d), %s signature\n",
+                    n_past, (int) prev_same->tokens.size(), (int) prev_same->tokens.size(), fresh ? "learned" : "seen");
+        }
+    }
+
+    // (b) predicted resume points: last occurrence of each learned signature in the new prompt
+    slot.rsm_points.clear();
+    for (const auto & s : rsm.sigs) {
+        for (int32_t q = n_new - RSM_SIG_LEN; q > n_past_prompt; --q) {
+            bool m = true;
+            for (int i = 0; i < RSM_SIG_LEN && m; ++i) {
+                m = in[q + i] == s.toks[(size_t) i];
+            }
+            if (m) {
+                slot.rsm_points.push_back(q);
+                break;
+            }
+        }
+    }
+    std::sort(slot.rsm_points.begin(), slot.rsm_points.end());
+    slot.rsm_points.erase(std::unique(slot.rsm_points.begin(), slot.rsm_points.end()), slot.rsm_points.end());
+    if (!slot.rsm_points.empty()) {
+        std::string pts;
+        for (auto q : slot.rsm_points) {
+            pts += " " + std::to_string(q);
+        }
+        SLT_INF(slot, "resume: predicted resume points:%s (prompt %d, cached %d)\n", pts.c_str(), n_new, n_past_prompt);
+    }
+
+    slot.rsm_prefix = -1;
+    bool loaded = false;
+
+    // (c) shared prefix state on disk
+    if (!rsm.dir.empty() && (params_base.ctx_checkpoints_n > 0 || rsm_prefix_only())) {
+        const bool has_dft = slot.spec != nullptr && !common_speculative_get_draft_contexts(slot.spec).empty();
+        if (rsm.env_hash == 0) {
+            const std::string desc = rsm_env_desc(params_base, has_dft);
+            rsm.env_hash = rsm_fnv(1469598103934665603ULL, desc.data(), desc.size()) | 1;
+            LOG_INF("resume: prefix states in %s, environment key %016llx\n",
+                    rsm.dir.c_str(), (unsigned long long) rsm.env_hash);
+        }
+        const uint64_t sys_hash = rsm_hash_tokens(system_tokens, 0x9e3779b97f4a7c15ULL);
+
+        std::error_code ec;
+        llama_tokens best_tokens;
+        uint64_t best_hash = 0;
+        int32_t best_p = -1;
+        for (const auto & e : std::filesystem::directory_iterator(rsm.dir, ec)) {
+            if (ec) {
+                break;
+            }
+            if (e.path().extension() != ".meta") {
+                continue;
+            }
+            llama_tokens mt;
+            uint64_t msys = 0, menv = 0;
+            if (!rsm_read_meta(e.path().string(), mt, msys, menv)) {
+                continue;
+            }
+            rsm_add_recent(-1, mt);
+            if (menv != rsm.env_hash || msys != sys_hash) {
+                continue;
+            }
+            const int32_t n = (int32_t) mt.size();
+            if (n < 64 || n > n_new || n <= std::max(n_past, n_past_prompt) || n >= n_new) {
+                continue;
+            }
+            if (!std::equal(mt.begin(), mt.end(), in.begin())) {
+                continue;
+            }
+            if (n > best_p) {
+                best_p = n;
+                best_tokens = std::move(mt);
+                best_hash = rsm_hash_tokens(best_tokens, sys_hash);
+            }
+        }
+        if (best_p > 0) {
+            const std::string ft = rsm_path(best_hash, "tgt");
+            const std::string fs = rsm_path(best_hash, "spec");
+            const std::string fm = rsm_path(best_hash, "meta");
+            bool ok = std::filesystem::exists(ft, ec) && rsm_sealed(ft);
+            std::vector<uint8_t> bytes;
+            size_t payload_size = 0;
+            if (ok) {
+                ok = rsm_load_state_payload(ctx, ft, slot.id, best_tokens, bytes, payload_size);
+            }
+            if (ok) {
+                const llama_pos expect_pos = (llama_pos) system_tokens.size() + best_p - 1;
+                const llama_pos got_pos = llama_kv_cache_seq_pos_max(ctx, slot.id);
+                if (got_pos != expect_pos) {
+                    SLT_WRN(slot, "resume: loaded prefix position %d != expected %d, discarding\n", (int) got_pos, (int) expect_pos);
+                    ok = false;
+                }
+            }
+            if (ok) {
+                if (slot.spec != nullptr && std::filesystem::exists(fs, ec) && rsm_sealed(fs)) {
+                    std::vector<uint8_t> sb;
+                    size_t sp_size = 0;
+                    if (rsm_read_bytes(fs, sb, &sp_size)) {
+                        sb.resize(sp_size);
+                        if (!common_speculative_set_state(slot.spec, slot.id, sb)) {
+                            SLT_WRN(slot, "resume: could not restore speculative state from %s\n", fs.c_str());
+                        }
+                    }
+                }
+                slot.cache_tokens.clear();
+                for (int32_t i = 0; i < best_p; ++i) {
+                    slot.cache_tokens.push_back(in[(size_t) i]);
+                }
+                n_past = best_p;
+                n_past_prompt = best_p;
+                clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
+                slot.checkpoint_pos = (llama_pos) system_tokens.size() + best_p - 1;
+                loaded = true;
+                SLT_INF(slot, "resume: loaded the %d-token prefix state from %s\n", best_p, ft.c_str());
+            } else {
+                SLT_WRN(slot, "resume: could not load the prefix state %s (removed; reading from token 0)\n", ft.c_str());
+                for (const char * ext : { "tgt", "spec", "meta" }) {
+                    std::filesystem::remove(rsm_path(best_hash, ext), ec);
+                }
+                // restore the system-prompt sequence copy lost by the failed restore
+                llama_kv_cache_seq_rm(ctx, slot.id, -1, -1);
+                if (!system_tokens.empty()) {
+                    llama_kv_cache_seq_cp(ctx, 0, slot.id, -1, -1);
+                }
+                slot.cache_tokens.clear();
+                clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
+                slot.checkpoint_pos = -1;
+                if (slot.spec != nullptr) {
+                    common_speculative_clear_sequence(slot.spec, slot.id);
+                }
+                n_past = 0;
+                n_past_prompt = 0;
+                slot.n_past_prompt = 0;
+            }
+        }
+        if (!loaded) {
+            int32_t p_save = -1;
+            for (const auto & e : rsm.recent) {
+                if (e.slot_id < 0) {
+                    continue;
+                }
+                const int32_t lcp = rsm_lcp(e.tokens, in);
+                if (lcp >= 64 && lcp > n_past_prompt && lcp < n_new) {
+                    p_save = std::max(p_save, lcp);
+                }
+            }
+            if (p_save < 0) {
+                for (int32_t q : slot.rsm_points) {
+                    if (q >= 64 && q > n_past_prompt && q < n_new) {
+                        p_save = q;
+                        break;
+                    }
+                }
+            }
+            if (p_save >= 0) {
+                slot.rsm_prefix = p_save;
+                SLT_INF(slot, "resume: will save the %d-token prefix state at token %d\n", p_save, p_save);
+            }
+        }
+    }
+
+    rsm_add_recent(slot.id, in);
+}
+
+void server_context::rsm_save_prefix(server_slot & slot) {
+    const int32_t p = slot.rsm_prefix;
+    slot.rsm_prefix = -1;
+    if (p < 64 || p >= slot.n_prompt_tokens) {
+        return;
+    }
+    if (rsm.dir.empty() || slot.prompt_tokens.has_mtmd_data()) {
+        return;
+    }
+    const llama_tokens in = slot.prompt_tokens.tokens_data();
+    if ((int32_t) in.size() < p) {
+        return;
+    }
+    llama_tokens pre(in.begin(), in.begin() + p);
+    if (rsm.env_hash == 0) {
+        const bool has_dft = slot.spec != nullptr && !common_speculative_get_draft_contexts(slot.spec).empty();
+        const std::string desc = rsm_env_desc(params_base, has_dft);
+        rsm.env_hash = rsm_fnv(1469598103934665603ULL, desc.data(), desc.size()) | 1;
+    }
+    const uint64_t sys_hash = rsm_hash_tokens(system_tokens, 0x9e3779b97f4a7c15ULL);
+    const uint64_t h = rsm_hash_tokens(pre, sys_hash);
+
+    std::error_code ec;
+    const std::string ft = rsm_path(h, "tgt");
+    const std::string fs = rsm_path(h, "spec");
+    const std::string fm = rsm_path(h, "meta");
+    const std::string tmp_t = ft + ".tmp";
+    const std::string tmp_s = fs + ".tmp";
+    const std::string tmp_m = fm + ".tmp";
+    const int64_t t0 = ggml_time_us();
+    size_t bytes = 0;
+
+    const size_t n_t = llama_state_seq_save_file(ctx, tmp_t.c_str(), slot.id, pre.data(), pre.size());
+    bytes += n_t;
+    bool ok = n_t > 0 && rsm_seal(tmp_t, n_t);
+    rsm_drop_cache(tmp_t);
+
+    std::vector<uint8_t> sp;
+    bool wrote_spec = false;
+    if (slot.spec != nullptr && common_speculative_get_state(slot.spec, slot.id, sp) && !sp.empty()) {
+        std::ofstream f(tmp_s, std::ios::binary);
+        f.write((const char *) sp.data(), (std::streamsize) sp.size());
+        f.flush();
+        const bool wspec = (bool) f && rsm_seal(tmp_s, sp.size());
+        bytes += sp.size();
+        rsm_drop_cache(tmp_s);
+        wrote_spec = wspec;
+        ok = ok && wspec;
+    } else {
+        std::filesystem::remove(tmp_s, ec);
+    }
+
+    const bool wmeta = rsm_write_meta(tmp_m, pre, sys_hash, rsm.env_hash);
+    ok = ok && wmeta;
+
+    if (ok) {
+        if (wrote_spec) {
+            std::filesystem::rename(tmp_s, fs, ec);
+            ok = ok && !ec;
+        } else {
+            std::filesystem::remove(fs, ec);
+        }
+        ec.clear();
+        std::filesystem::rename(tmp_m, fm, ec);
+        ok = ok && !ec;
+        ec.clear();
+        std::filesystem::rename(tmp_t, ft, ec); // .tgt appears last: complete set marker
+        ok = ok && !ec;
+        if (ok) {
+            rsm_drop_cache(ft);
+        }
+    }
+    if (!ok) {
+        std::filesystem::remove(tmp_t, ec);
+        std::filesystem::remove(tmp_s, ec);
+        std::filesystem::remove(tmp_m, ec);
+    }
+    SLT_INF(slot, "resume: %s the %d-token prefix state (%.1f MiB) in %.2f s\n",
+            ok ? "wrote" : "FAILED to write", p, bytes / 1024.0 / 1024.0, (ggml_time_us() - t0) / 1e6);
+    rsm_prune();
 }
 
 void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t n_batch,  int32_t & batch_type) {
@@ -4388,6 +5069,8 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         if (!slot.params.cache_prompt) {
                             slot.n_past_se = 0;
                             slot.ga_i = 0;
+                            slot.n_past = 0;
+                            slot.n_past_prompt = 0;
                         }
                         else {
                             GGML_ASSERT(slot.ga_n == 1);
@@ -4428,6 +5111,9 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                                 }
                             }
 
+                        }
+                        rsm_task_start(slot, slot.n_past, slot.n_past_prompt);
+                        if (slot.params.cache_prompt) {
                             // push the prompt into the sampling context (do not apply grammar)
                             for (int i = 0; i < slot.n_past; ++i) {
                                 common_sampler_accept(slot.ctx_sampling, ctx, slot.cache_tokens[i], false);
@@ -4587,15 +5273,30 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     slot.n_past_prompt++;
                     slot.n_past++;
                     slot.image_just_processed = false;
-                    if (params_base.do_checkpoint && slot.n_prompt_tokens - slot.n_past_prompt == params_base.ctx_checkpoints_tolerance) {
+                    bool rsm_break = false;
+                    if (params_base.do_checkpoint && slot.rsm_is_point(slot.n_past_prompt)) {
                         slot.do_checkpoint = true;
+                        slot.checkpoint_kind = RSM_KIND_SIG;
+                        rsm_break = true;
+                    }
+                    if (slot.rsm_prefix >= 0 && slot.n_past_prompt == slot.rsm_prefix) {
+                        slot.rsm_do_save_prefix = true;
+                        if (params_base.do_checkpoint) {
+                            slot.do_checkpoint = true;
+                            slot.checkpoint_kind = RSM_KIND_PREFIX;
+                        }
+                        rsm_break = true;
+                    }
+                    if (!rsm_break && params_base.do_checkpoint && slot.n_prompt_tokens - slot.n_past_prompt == params_base.ctx_checkpoints_tolerance) {
+                        slot.do_checkpoint = true;
+                        slot.checkpoint_kind = RSM_KIND_END;
                     }
                     if (slot.n_prompt_tokens - slot.n_past_prompt == 1) {
                         if (slot.n_buffer != 0 && params_base.can_ban_phrases && llama_model_has_recurrent(llama_get_model(slot.ctx))) {
                             slot.do_rewind_chekpoint = true;
                         }
                     }
-                    if (slot.do_checkpoint || slot.do_rewind_chekpoint) {
+                    if (slot.rsm_do_save_prefix || slot.do_checkpoint || slot.do_rewind_chekpoint) {
                         break;
                     }
                 }
@@ -4869,7 +5570,7 @@ bool server_context::accept_special_token(const server_slot& slot, const  llama_
 void server_context::release_slot_after_final_response(server_slot & slot) {
     slot.print_timings();
     if (params_base.do_checkpoint) {
-        create_checkpoint(slot);
+        create_checkpoint(slot, false, RSM_KIND_END);
     }
     slot.release();
     slot.released = true;
@@ -5307,11 +6008,18 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             bool is_active_slot = (slot.state == SLOT_STATE_PROCESSING);
 
             if (!is_active_slot || slot.i_batch < (int)i || slot.i_batch >= (int)(i + n_tokens)) {
-                // save checkpoint during prompt processing
+                // save checkpoint / shared prefix during prompt processing
                 if (slot.command == SLOT_COMMAND_LOAD_PROMPT) {
+                    if (slot.rsm_do_save_prefix) {
+                        rsm_save_prefix(slot);
+                        slot.rsm_do_save_prefix = false;
+                    }
                     if (slot.do_checkpoint) {
-                        create_checkpoint(slot, true);
+                        if (params_base.ctx_checkpoints_n > 0 && params_base.do_checkpoint) {
+                            create_checkpoint(slot, true, slot.checkpoint_kind);
+                        }
                         slot.do_checkpoint = false;
+                        slot.checkpoint_kind = 0;
                     } else {
                         create_checkpoint_at_interval(slot);
                     }
@@ -5413,7 +6121,7 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 metrics.on_prompt_eval(slot);
                 // create checkpoint after prompt processing ends
                 if (params_base.ctx_checkpoints_tolerance<=0 && params_base.do_checkpoint) {
-                    create_checkpoint(slot, true);
+                    create_checkpoint(slot, true, RSM_KIND_END);
                 }
                 if (slot.n_buffer != 0 && params_base.can_ban_phrases) {
                     create_rewind_checkpoint(slot);

@@ -850,3 +850,125 @@ static void dflash_context_shift(
     state.target_window_materialized = false;
     llama_reset_dflash_kv_cache_state(state.ctx_dft);
 }
+
+static bool dflash_save_state(common_speculative_state_dflash & state, std::vector<uint8_t> & out) {
+    out.clear();
+    if (!state.ready || state.target_window_rows <= 0 || state.target_window_pos.empty() ||
+            state.n_target_features <= 0 || state.cross_ctx <= 0 || state.ctx_dft == nullptr) {
+        return false;
+    }
+    const int32_t rows = state.target_window_rows;
+    const size_t row_width = (size_t) state.n_target_features;
+    if (state.target_window_pos.size() != (size_t) rows) {
+        return false;
+    }
+    const dflash_target_window_span span = dflash_get_target_window_span(state);
+    if (span.features == nullptr || span.n_floats != (size_t) rows * row_width) {
+        return false;
+    }
+
+    auto push_u32 = [&](uint32_t v) {
+        const size_t off = out.size();
+        out.resize(off + sizeof(v));
+        std::memcpy(out.data() + off, &v, sizeof(v));
+    };
+    auto push_u64 = [&](uint64_t v) {
+        const size_t off = out.size();
+        out.resize(off + sizeof(v));
+        std::memcpy(out.data() + off, &v, sizeof(v));
+    };
+    auto push_i32 = [&](int32_t v) {
+        const size_t off = out.size();
+        out.resize(off + sizeof(v));
+        std::memcpy(out.data() + off, &v, sizeof(v));
+    };
+
+    push_u32(0x44465354U); // "DFST"
+    push_u32(1U);
+    push_i32(state.n_target_features);
+    push_i32(state.cross_ctx);
+    push_i32(rows);
+    push_i32((int32_t) state.last_target_pos);
+    push_u64(state.target_window_version);
+    push_u32((uint32_t) state.target_window_pos.size());
+    for (llama_pos pos : state.target_window_pos) {
+        push_i32((int32_t) pos);
+    }
+    push_u32((uint32_t) span.n_floats);
+    const size_t off = out.size();
+    out.resize(off + span.n_floats * sizeof(float));
+    std::memcpy(out.data() + off, span.features, span.n_floats * sizeof(float));
+    return true;
+}
+
+static bool dflash_load_state(common_speculative_state_dflash & state, const std::vector<uint8_t> & in) {
+    if (!state.ready || state.ctx_dft == nullptr) {
+        return false;
+    }
+    size_t off = 0;
+    auto read_u32 = [&](uint32_t & v) -> bool {
+        if (off + sizeof(v) > in.size()) return false;
+        std::memcpy(&v, in.data() + off, sizeof(v));
+        off += sizeof(v);
+        return true;
+    };
+    auto read_u64 = [&](uint64_t & v) -> bool {
+        if (off + sizeof(v) > in.size()) return false;
+        std::memcpy(&v, in.data() + off, sizeof(v));
+        off += sizeof(v);
+        return true;
+    };
+    auto read_i32 = [&](int32_t & v) -> bool {
+        if (off + sizeof(v) > in.size()) return false;
+        std::memcpy(&v, in.data() + off, sizeof(v));
+        off += sizeof(v);
+        return true;
+    };
+
+    uint32_t magic = 0, version = 0;
+    int32_t width = 0, cross = 0, rows = 0, last_pos = 0;
+    uint64_t window_version = 0;
+    uint32_t npos = 0, nfloats = 0;
+    if (!read_u32(magic) || magic != 0x44465354U ||
+            !read_u32(version) || version != 1U ||
+            !read_i32(width) || !read_i32(cross) || !read_i32(rows) || !read_i32(last_pos) ||
+            !read_u64(window_version) || !read_u32(npos)) {
+        return false;
+    }
+    if (width != state.n_target_features || cross != state.cross_ctx ||
+            rows <= 0 || rows > state.cross_ctx || npos != (uint32_t) rows) {
+        return false;
+    }
+    std::vector<llama_pos> positions((size_t) rows);
+    for (int32_t i = 0; i < rows; ++i) {
+        int32_t p = 0;
+        if (!read_i32(p)) return false;
+        positions[(size_t) i] = (llama_pos) p;
+    }
+    if (!read_u32(nfloats) || nfloats != (uint32_t) ((size_t) rows * (size_t) width)) {
+        return false;
+    }
+    if (off + (size_t) nfloats * sizeof(float) > in.size()) {
+        return false;
+    }
+    std::vector<float> rows_data((size_t) nfloats);
+    std::memcpy(rows_data.data(), in.data() + off, (size_t) nfloats * sizeof(float));
+    off += (size_t) nfloats * sizeof(float);
+    if (off != in.size()) {
+        return false;
+    }
+
+    dflash_clear_target_features(state);
+    state.target_window_pos = std::move(positions);
+    state.target_window_rows = rows;
+    state.last_target_pos = (llama_pos) last_pos;
+    state.target_window_version = window_version;
+    dflash_ring_reset_rows(state, rows_data.data(), rows);
+    state.target_window_keep_rows = 0;
+    state.target_window_append_rows = 0;
+    state.target_window_replace = false;
+    state.target_window_materialized = false;
+    state.target_window_append_features.clear();
+    dflash_record_window_update(state, 0, rows, true);
+    return true;
+}

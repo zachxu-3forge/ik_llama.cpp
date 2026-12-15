@@ -121,8 +121,17 @@ struct server_slot {
 
     llama_pos checkpoint_pos = -1;
     bool do_checkpoint = false;
+    int32_t checkpoint_kind = 0;
     bool do_rewind_chekpoint = false;
     bool image_just_processed = false;
+
+    // resume / shared-prefix state
+    std::vector<int32_t> rsm_points;
+    int32_t rsm_prefix = -1;
+    bool rsm_do_save_prefix = false;
+    bool rsm_is_point(int32_t pos) const {
+        return std::binary_search(rsm_points.begin(), rsm_points.end(), pos);
+    }
 
     // sampling
     llama_token sampled; // in speculative mode, this is the last accepted token
@@ -398,7 +407,9 @@ struct server_context {
     // Re-aggregates all active vectors and updates the model state
     bool apply_control_vectors_internal();
 
-    bool create_checkpoint(server_slot & slot, bool prompt_end = false);
+    bool create_checkpoint(server_slot & slot, bool prompt_end = false, int kind = 0);
+    void rsm_task_start(server_slot & slot, int32_t & n_past, int32_t & n_past_prompt);
+    void rsm_save_prefix(server_slot & slot);
 
     void apply_checkpoint(server_slot & slot);
 
