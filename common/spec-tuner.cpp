@@ -385,8 +385,9 @@ int spec_tuner::select_dflash_adaptive(spec_tuner_coord & coord) {
         bestv = V[(size_t) dmax];
         for (int d = dmin; d < dmax; ++d) {
             // keep the configured max depth unless a shallower depth has enough cost
-            // samples to clearly beat it (avoids switching on a single noisy probe)
-            if (adapt_n[(size_t) d] >= 3 &&
+            // samples and observed step reward to clearly beat it
+            if (adapt_n[(size_t) d] >= 3 && coord.arms[(size_t) d].N >= 3 && coord.arms[(size_t) dmax].N >= 3 &&
+                    coord.arms[(size_t) d].Q > coord.arms[(size_t) dmax].Q * (1.0 + adapt_hyst) &&
                     V[(size_t) d] > V[(size_t) dmax] * (1.0 + adapt_hyst) && V[(size_t) d] > bestv) {
                 bestv = V[(size_t) d];
                 best = d;
@@ -406,7 +407,14 @@ int spec_tuner::select_dflash_adaptive(spec_tuner_coord & coord) {
     int chosen = best;
     bool exploratory = false;
     if (adapt_explore > 0) {
-        if (adapt_steps % adapt_explore == adapt_explore / 2 && chosen + 1 <= dmax) {
+        if (chosen == dmax) {
+            // at the anchor only the shallower neighbour is useful; probe it sooner
+            const int period = std::max(1, adapt_explore / 2);
+            if (adapt_steps % period == 0 && chosen - 1 >= dmin) {
+                chosen--;
+                exploratory = true;
+            }
+        } else if (adapt_steps % adapt_explore == adapt_explore / 2 && chosen + 1 <= dmax) {
             chosen++;
             exploratory = true;
         } else if (adapt_steps % adapt_explore == 0 && chosen - 1 >= dmin) {
