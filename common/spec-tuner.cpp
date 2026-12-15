@@ -4,6 +4,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <iomanip>
 #include <random>
 
@@ -94,17 +95,23 @@ void spec_tuner_coord::build_grid_int(int lo, int hi, int step, int user_value) 
 
 void spec_tuner::reset_exploration() {
     n_resets++;
-    LOG_DBG("Autotune task change detected (n_low=%d) — resetting MAB (reset #%d)\n", n_low, n_resets);
+    LOG_DBG("Autotune task change detected (n_low=%d) - resetting tuner (reset #%d)\n", n_low, n_resets);
     for (auto & coord : coords) {
         coord.reset_scores();
     }
+    adapt_ms.assign(adapt_ms.size(), 0.0);
+    adapt_n.assign(adapt_n.size(), 0);
+    adapt_cnt.assign(adapt_cnt.size(), 0);
+    adapt_hist.clear();
+    adapt_steps = 0;
+    adapt_best_depth = configured_n_max;
     dflash_quarantined.assign(dflash_quarantined.size(), false);
     dflash_probe_cursor = 0;
     dflash_last_exploratory = false;
     dflash_last_recovery_probe = false;
     if (has_dflash_target_only_arm() && !coords.empty() && !coords[0].arms.empty()) {
-        coords[0].current_idx = 0;
-        coords[0].best_idx = 0;
+        coords[0].current_idx = dflash_adaptive ? coords[0].find_nearest_arm((float) configured_n_max) : 0;
+        coords[0].best_idx    = dflash_adaptive ? coords[0].find_nearest_arm((float) configured_n_max) : 0;
     }
     n_low = 0;
     cooldown = cooldown_max;
@@ -143,6 +150,36 @@ void spec_tuner::init(common_speculative_type type, const common_params_speculat
     n_quarantines = 0;
     n_recovery_probes = 0;
     coords.clear();
+    dflash_adaptive = false;
+    if (type == COMMON_SPECULATIVE_TYPE_DFLASH) {
+        const char * e_adapt = getenv("LLAMA_SPEC_ADAPT");
+        dflash_adaptive = !(e_adapt && atoi(e_adapt) == 0);
+        auto env_d = [](const char * name, double def) {
+            const char * e = getenv(name);
+            return e ? atof(e) : def;
+        };
+        auto env_i = [](const char * name, int def) {
+            const char * e = getenv(name);
+            return e ? atoi(e) : def;
+        };
+        adapt_kappa   = env_d("LLAMA_SPEC_ADAPT_KAPPA", 0.18);
+        adapt_window  = std::max(1, env_i("LLAMA_SPEC_ADAPT_W", 48));
+        adapt_min     = env_i("LLAMA_SPEC_ADAPT_MIN", 0);
+        adapt_hyst    = env_d("LLAMA_SPEC_ADAPT_HYST", 0.02);
+        adapt_explore = env_i("LLAMA_SPEC_ADAPT_EXPLORE", 16);
+        adapt_anchor  = env_i("LLAMA_SPEC_ADAPT_ANCHOR", 0);
+        adapt_log     = env_i("LLAMA_SPEC_ADAPT_LOG", 0);
+        adapt_ms.assign((size_t) configured_n_max + 1, 0.0);
+        adapt_n.assign((size_t) configured_n_max + 1, 0);
+        adapt_cnt.assign((size_t) configured_n_max + 1, 0);
+        adapt_hist.clear();
+        adapt_steps = 0;
+        adapt_best_depth = configured_n_max;
+        if (dflash_adaptive) {
+            LOG_DBG("Autotune DFlash adaptive model: kappa=%.2f window=%d min=%d hyst=%.2f explore=%d anchor=%d\n",
+                    adapt_kappa, adapt_window, std::max(0, adapt_min), adapt_hyst, adapt_explore, adapt_anchor);
+        }
+    }
     n_calls    = 0;
     n_requests = 0;
     ema_tps    = 0.0;
@@ -286,6 +323,100 @@ int spec_tuner::select_dflash_arm(spec_tuner_coord & coord) {
     return best_idx;
 }
 
+int spec_tuner::select_dflash_adaptive(spec_tuner_coord & coord) {
+    const int dmax = std::max(0, configured_n_max);
+    dflash_last_exploratory = false;
+    dflash_last_recovery_probe = false;
+
+    if ((int) adapt_ms.size() < dmax + 1) {
+        adapt_ms.resize((size_t) dmax + 1, 0.0);
+        adapt_n.resize((size_t) dmax + 1, 0);
+        adapt_cnt.resize((size_t) dmax + 1, 0);
+    }
+    const int dmin = std::max(0, std::min(adapt_min, dmax));
+    adapt_steps++;
+
+    // q[i] = smoothed P(draft token i+1 accepted | at least i+1 drafted)
+    std::vector<double> q((size_t) dmax, 0.6);
+    for (int i = 0; i < dmax; ++i) {
+        double acc = 1.2;
+        double tri = 2.0;
+        for (const auto & h : adapt_hist) {
+            if ((int) h.first > i) {
+                tri += 1.0;
+                if ((int) h.second > i) {
+                    acc += 1.0;
+                }
+            }
+        }
+        q[(size_t) i] = acc / tri;
+    }
+
+    // Expected tokens per step for depth d: 1 + sum_i P(accept position i+1).
+    std::vector<double> E((size_t) dmax + 1, 1.0);
+    for (int d = 1; d <= dmax; ++d) {
+        E[(size_t) d] = E[(size_t) d - 1] + q[(size_t) d - 1];
+    }
+
+    int ref = -1;
+    for (int d = 0; d <= dmax; ++d) {
+        if (adapt_n[(size_t) d] > 0 && (ref < 0 || adapt_n[(size_t) d] > adapt_n[(size_t) ref])) {
+            ref = d;
+        }
+    }
+
+    std::vector<double> T((size_t) dmax + 1, 0.0);
+    std::vector<double> V((size_t) dmax + 1, 0.0);
+    for (int d = 0; d <= dmax; ++d) {
+        if (adapt_n[(size_t) d] > 0) {
+            T[(size_t) d] = adapt_ms[(size_t) d];
+        } else if (ref >= 0) {
+            T[(size_t) d] = adapt_ms[(size_t) ref] * (1.0 + adapt_kappa * d) / (1.0 + adapt_kappa * ref);
+        } else {
+            T[(size_t) d] = 1.0 + adapt_kappa * d;
+        }
+        V[(size_t) d] = E[(size_t) d] / std::max(T[(size_t) d], 1e-9);
+    }
+
+    int best = dmin;
+    double bestv = -1.0;
+    if (adapt_anchor) {
+        best = dmax;
+        bestv = V[(size_t) dmax];
+        for (int d = dmin; d < dmax; ++d) {
+            if (V[(size_t) d] > V[(size_t) dmax] * (1.0 + adapt_hyst) && V[(size_t) d] > bestv) {
+                bestv = V[(size_t) d];
+                best = d;
+            }
+        }
+    } else {
+        for (int d = dmin; d <= dmax; ++d) {
+            if (bestv < 0.0 || V[(size_t) d] > bestv * (1.0 + adapt_hyst)) {
+                bestv = V[(size_t) d];
+                best = d;
+            }
+        }
+    }
+    adapt_best_depth = best;
+    coord.best_idx = coord.find_nearest_arm((float) adapt_best_depth);
+
+    int chosen = best;
+    bool exploratory = false;
+    if (adapt_explore > 0) {
+        if (adapt_steps % adapt_explore == adapt_explore / 2 && chosen + 1 <= dmax) {
+            chosen++;
+            exploratory = true;
+        } else if (adapt_steps % adapt_explore == 0 && chosen - 1 >= dmin) {
+            chosen--;
+            exploratory = true;
+        }
+    }
+    dflash_last_exploratory = exploratory;
+    adapt_cnt[(size_t) chosen]++;
+
+    return coord.find_nearest_arm((float) chosen);
+}
+
 void spec_tuner::update_dflash_quarantine() {
     if (!has_dflash_target_only_arm() || coords.empty() || coords[0].arms.empty()) {
         return;
@@ -334,7 +465,7 @@ void spec_tuner::propose(common_params_speculative & params) {
     // always select fresh arm for every draft call
     for (auto & coord : coords) {
         if (has_dflash_target_only_arm() && coord.name == "n_max") {
-            coord.current_idx = select_dflash_arm(coord);
+            coord.current_idx = use_adaptive_dflash() ? select_dflash_adaptive(coord) : select_dflash_arm(coord);
             if ((int) coord.arms[coord.current_idx].value == 0) {
                 n_target_only_selections++;
             } else {
@@ -386,7 +517,28 @@ void spec_tuner::accept_feedback(int n_accepted, int n_drafted, double step_tps)
         coord.update(reward);
     }
 
-    update_dflash_quarantine();
+    if (use_adaptive_dflash() && !coords.empty()) {
+        if ((int) adapt_ms.size() < configured_n_max + 1) {
+            adapt_ms.resize((size_t) configured_n_max + 1, 0.0);
+            adapt_n.resize((size_t) configured_n_max + 1, 0);
+            adapt_cnt.resize((size_t) configured_n_max + 1, 0);
+        }
+        const int d = std::max(0, std::min(n_drafted, configured_n_max));
+        if (step_tps > 0.0) {
+            const double ms = (n_accepted + 1.0) * 1000.0 / step_tps;
+            adapt_ms[(size_t) d] = adapt_n[(size_t) d] == 0 ? ms : 0.8 * adapt_ms[(size_t) d] + 0.2 * ms;
+        }
+        adapt_n[(size_t) d]++;
+        if (n_drafted > 0) {
+            adapt_hist.emplace_back((uint8_t) std::min(n_drafted, 255), (uint8_t) std::min(n_accepted, 255));
+            if ((int) adapt_hist.size() > adapt_window) {
+                adapt_hist.erase(adapt_hist.begin());
+            }
+        }
+        coords[0].best_idx = coords[0].find_nearest_arm((float) adapt_best_depth);
+    } else {
+        update_dflash_quarantine();
+    }
 
     if (cooldown > 0) {
         cooldown--;
@@ -469,6 +621,9 @@ void spec_tuner::print_best() const {
 
         if (n_resets > 0) oss << " resets=" << n_resets;
         if (n_low > 0)    oss << " n_low=" << n_low;
+        if (use_adaptive_dflash()) {
+            oss << " adaptive_best=" << adapt_best_depth;
+        }
         if (has_dflash_target_only_arm()) {
             oss << " configured_n_max=" << configured_n_max
                 << " target_only=" << n_target_only_selections

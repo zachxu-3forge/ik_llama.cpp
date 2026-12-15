@@ -47,6 +47,23 @@ struct spec_tuner {
     uint64_t n_quarantines = 0;
     uint64_t n_recovery_probes = 0;
 
+    // Model-based adaptive depth for DFlash (LLAMA_SPEC_ADAPT): per-position acceptance window
+    // plus an EMA of step cost per drafted depth; picks the depth with best expected tokens/s.
+    bool     dflash_adaptive = false;
+    double   adapt_kappa = 0.18;
+    int      adapt_window = 48;
+    int      adapt_min = 0;
+    double   adapt_hyst = 0.02;
+    int      adapt_explore = 16;
+    int      adapt_anchor = 0;
+    int      adapt_log = 0;
+    int      adapt_steps = 0;
+    int      adapt_best_depth = 0;
+    std::vector<double> adapt_ms;
+    std::vector<int>    adapt_n;
+    std::vector<int>    adapt_cnt;
+    std::vector<std::pair<uint8_t, uint8_t>> adapt_hist;
+
     // task-change detection (per-call)
     // If tuner goes bad for 30 consecutive calls, reset the tuner.
     double   step_ema        = 0.0;
@@ -87,5 +104,7 @@ struct spec_tuner {
 
 private:
     int select_dflash_arm(spec_tuner_coord & coord);
+    int select_dflash_adaptive(spec_tuner_coord & coord);
     void update_dflash_quarantine();
+    bool use_adaptive_dflash() const { return dflash_adaptive && has_dflash_target_only_arm(); }
 };
