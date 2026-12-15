@@ -16855,6 +16855,27 @@ static void ggml_compute_forward_repeat_back(
 
 // ggml_compute_forward_concat
 
+// Shared by concat/get_rows: spread short rows/columns over all threads when the
+// outer dimension is smaller than the thread count (GGML_ROWSPLIT=0 disables).
+static bool ggml_rowsplit_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_ROWSPLIT");
+        enabled = env ? atoi(env) != 0 : 1;
+    }
+    return enabled > 0;
+}
+
+// Row-local dequantizers (no interleaved _rN/_xN row groups) can dequantize a column slice.
+static bool ggml_rowsplit_row_local_type(enum ggml_type type) {
+    const char * name = type_traits[type].type_name;
+    if (!name) return false;
+    for (const char * p = name; (p = strchr(p, '_')) != NULL; ++p) {
+        if ((p[1] == 'r' || p[1] == 'x') && p[2] >= '0' && p[2] <= '9') return false;
+    }
+    return true;
+}
+
 static bool ggml_compute_forward_concat_any_opt(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst) {
@@ -17030,6 +17051,30 @@ static void ggml_compute_forward_concat_f32(
     o[dim] = src0->ne[dim];
 
     const float * x;
+
+    const bool rs = ggml_rowsplit_enabled();
+    if (rs) {
+        // Rows are contiguous in dim 0 (asserted above): copy whole row segments and
+        // spread (i3, i2, i1) over threads even when ne2 < nth.
+        int64_t r = 0;
+        for (int i3 = 0; i3 < ne3; i3++) {
+            for (int i2 = 0; i2 < ne2; i2++) {
+                for (int i1 = 0; i1 < ne1; i1++, r++) {
+                    if (r % nth != ith) continue;
+                    float * y = (float *)((char *)dst->data + i1*nb1 + i2*nb2 + i3*nb3);
+                    if (dim == 0) {
+                        memcpy(y, (const char *)src0->data + i1*nb01 + i2*nb02 + i3*nb03, ne00*sizeof(float));
+                        memcpy(y + ne00, (const char *)src1->data + i1*nb11 + i2*nb12 + i3*nb13, ne10*sizeof(float));
+                    } else if (i1 < ne01 && i2 < ne02 && i3 < ne03) {
+                        memcpy(y, (const char *)src0->data + i1*nb01 + i2*nb02 + i3*nb03, ne0*sizeof(float));
+                    } else {
+                        memcpy(y, (const char *)src1->data + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13, ne0*sizeof(float));
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     // TODO: smarter multi-theading
     for (int i3 = 0; i3 < ne3; i3++) {
@@ -21221,6 +21266,38 @@ static void ggml_compute_forward_get_rows_q(
     const int ith = params->ith;
     const int nth = params->nth;
 
+    // With fewer rows than threads, split each row along quantization blocks so
+    // all threads participate (e.g. a single-token embedding lookup).
+    const int64_t blck_size = type_traits[type].blck_size;
+    const int64_t row_meta  = type_traits[type].row_meta_size;
+    if (nr < nth && row_meta == 0 && blck_size > 0 && nc % blck_size == 0 &&
+            ggml_rowsplit_enabled() && ggml_rowsplit_row_local_type(type)) {
+        const int64_t nblk = nc/blck_size;
+        const int64_t db   = (nblk + nth - 1)/nth;
+        const int64_t b0   = MIN(db*ith, nblk);
+        const int64_t b1   = MIN(b0 + db, nblk);
+        if (b0 < b1) {
+            const int64_t c0 = b0*blck_size;
+            const int64_t nc_this = (b1 - b0)*blck_size;
+            const size_t  blk_bytes = ggml_type_size(type);
+            for (int64_t i = 0; i < nr; ++i) {
+                const int64_t i12 = i/(ne11*ne10);
+                const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+                const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
+                const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+                float * dst_row = (float *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3);
+                if (i01 < 0 || i01 >= ne01) {
+                    memset(dst_row + c0, 0, nc_this*sizeof(float));
+                    continue;
+                }
+                dequantize_row_q(
+                        (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03 + b0*blk_bytes),
+                             dst_row + c0, nc_this);
+            }
+        }
+        return;
+    }
+
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
 
@@ -21352,6 +21429,29 @@ static void ggml_compute_forward_get_rows_f32(
 
     const int ith = params->ith;
     const int nth = params->nth;
+
+    if (nr < nth && ggml_rowsplit_enabled()) {
+        const int64_t dc = ((nc + nth - 1)/nth + 15)/16*16;
+        const int64_t c0 = MIN(dc*ith, nc);
+        const int64_t c1 = MIN(c0 + dc, nc);
+        if (c0 < c1) {
+            for (int64_t i = 0; i < nr; ++i) {
+                const int64_t i12 = i/(ne11*ne10);
+                const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+                const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
+                const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+                float * dst_row = (float *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3);
+                if (i01 >= 0 && i01 < ne01) {
+                    ggml_vec_cpy_f32(c1 - c0,
+                            dst_row + c0,
+                            (float *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03) + c0);
+                } else {
+                    memset(dst_row + c0, 0, (c1 - c0)*sizeof(float));
+                }
+            }
+        }
+        return;
+    }
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
