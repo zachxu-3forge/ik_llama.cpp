@@ -530,6 +530,9 @@ struct llama_context {
             struct ggml_tensor * cache_input_target_features = nullptr;
             struct ggml_tensor * cache_input_pos_ctx = nullptr;
             struct ggml_tensor * cache_input_rows = nullptr;
+            std::vector<float> cache_pad_features;
+            std::vector<llama_pos> cache_pad_pos;
+            std::vector<int32_t> cache_rows_idx;
             struct ggml_tensor * kq_mask_tensor = nullptr;
             struct ggml_tensor * kq_mask_swa_tensor = nullptr;
             struct ggml_tensor * draft_tail_rows_tensor = nullptr;

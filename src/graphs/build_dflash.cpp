@@ -126,6 +126,7 @@ ggml_cgraph * llm_build_context::build_dflash_kv_cache() {
     GGML_ASSERT(lctx.ensure_dflash_kv_cache_tensors((int32_t) ctx_len));
     GGML_ASSERT(update_rows > 0 && update_rows <= ctx_len);
     GGML_ASSERT(write_pos >= 0 && write_pos < ctx_len);
+    GGML_UNUSED(write_pos);
 
     ggml_cgraph * gf = ggml_new_graph_custom(ctx0, model.max_nodes((int) std::max<int64_t>(1, update_rows)) + 24 * n_layer, false);
 
@@ -137,13 +138,9 @@ ggml_cgraph * llm_build_context::build_dflash_kv_cache() {
     ggml_set_input(lctx.dflash.kv.cache_input_pos_ctx);
     cb(lctx.dflash.kv.cache_input_pos_ctx, "dflash_kv_input_pos_ctx", -1);
 
-    if (hparams.dflash_dsv4) {
-        lctx.dflash.kv.cache_input_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, update_rows);
-        ggml_set_input(lctx.dflash.kv.cache_input_rows);
-        cb(lctx.dflash.kv.cache_input_rows, "dflash_kv_input_rows", -1);
-    } else {
-        lctx.dflash.kv.cache_input_rows = nullptr;
-    }
+    lctx.dflash.kv.cache_input_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, update_rows);
+    ggml_set_input(lctx.dflash.kv.cache_input_rows);
+    cb(lctx.dflash.kv.cache_input_rows, "dflash_kv_input_rows", -1);
 
     ggml_tensor * target_features = lctx.dflash.kv.cache_input_target_features;
     if (hparams.dflash_laguna) {
@@ -265,90 +262,13 @@ ggml_cgraph * llm_build_context::build_dflash_kv_cache() {
         Vcur_ctx = ggml_cont(ctx0, ggml_permute(ctx0, Vcur_ctx, 0, 2, 1, 3));
         cb(Vcur_ctx, "dflash_kv_v_physical", il);
 
-        const int32_t first_rows = std::min<int32_t>((int32_t) update_rows, (int32_t) ctx_len - write_pos);
-        const int32_t second_rows = (int32_t) update_rows - first_rows;
+        ggml_tensor * Kstore = ggml_set_rows(ctx0, lctx.dflash.kv.k_ctx_cache[il], Kcur_ctx, lctx.dflash.kv.cache_input_rows);
+        cb(Kstore, "dflash_kv_k_store", il);
+        ggml_build_forward_expand(gf, Kstore);
 
-        if (first_rows > 0) {
-            ggml_tensor * Ksrc_first = first_rows == update_rows
-                ? Kcur_ctx
-                : ggml_view_3d(ctx0, Kcur_ctx,
-                    Kcur_ctx->ne[0],
-                    first_rows,
-                    Kcur_ctx->ne[2],
-                    Kcur_ctx->nb[1],
-                    Kcur_ctx->nb[2],
-                    0);
-            ggml_tensor * Vsrc_first = first_rows == update_rows
-                ? Vcur_ctx
-                : ggml_view_3d(ctx0, Vcur_ctx,
-                    Vcur_ctx->ne[0],
-                    first_rows,
-                    Vcur_ctx->ne[2],
-                    Vcur_ctx->nb[1],
-                    Vcur_ctx->nb[2],
-                    0);
-            ggml_tensor * Kdst_first = ggml_view_3d(ctx0, lctx.dflash.kv.k_ctx_cache[il],
-                lctx.dflash.kv.k_ctx_cache[il]->ne[0],
-                first_rows,
-                lctx.dflash.kv.k_ctx_cache[il]->ne[2],
-                lctx.dflash.kv.k_ctx_cache[il]->nb[1],
-                lctx.dflash.kv.k_ctx_cache[il]->nb[2],
-                (size_t) write_pos * lctx.dflash.kv.k_ctx_cache[il]->nb[1]);
-            ggml_tensor * Vdst_first = ggml_view_3d(ctx0, lctx.dflash.kv.v_ctx_cache[il],
-                lctx.dflash.kv.v_ctx_cache[il]->ne[0],
-                first_rows,
-                lctx.dflash.kv.v_ctx_cache[il]->ne[2],
-                lctx.dflash.kv.v_ctx_cache[il]->nb[1],
-                lctx.dflash.kv.v_ctx_cache[il]->nb[2],
-                (size_t) write_pos * lctx.dflash.kv.v_ctx_cache[il]->nb[1]);
-
-            ggml_tensor * Kstore_first = ggml_cpy(ctx0, Ksrc_first, Kdst_first);
-            cb(Kstore_first, "dflash_kv_k_store", il);
-            ggml_build_forward_expand(gf, Kstore_first);
-
-            ggml_tensor * Vstore_first = ggml_cpy(ctx0, Vsrc_first, Vdst_first);
-            cb(Vstore_first, "dflash_kv_v_store", il);
-            ggml_build_forward_expand(gf, Vstore_first);
-        }
-
-        if (second_rows > 0) {
-            ggml_tensor * Ksrc_second = ggml_view_3d(ctx0, Kcur_ctx,
-                Kcur_ctx->ne[0],
-                second_rows,
-                Kcur_ctx->ne[2],
-                Kcur_ctx->nb[1],
-                Kcur_ctx->nb[2],
-                (size_t) first_rows * Kcur_ctx->nb[1]);
-            ggml_tensor * Vsrc_second = ggml_view_3d(ctx0, Vcur_ctx,
-                Vcur_ctx->ne[0],
-                second_rows,
-                Vcur_ctx->ne[2],
-                Vcur_ctx->nb[1],
-                Vcur_ctx->nb[2],
-                (size_t) first_rows * Vcur_ctx->nb[1]);
-            ggml_tensor * Kdst_second = ggml_view_3d(ctx0, lctx.dflash.kv.k_ctx_cache[il],
-                lctx.dflash.kv.k_ctx_cache[il]->ne[0],
-                second_rows,
-                lctx.dflash.kv.k_ctx_cache[il]->ne[2],
-                lctx.dflash.kv.k_ctx_cache[il]->nb[1],
-                lctx.dflash.kv.k_ctx_cache[il]->nb[2],
-                0);
-            ggml_tensor * Vdst_second = ggml_view_3d(ctx0, lctx.dflash.kv.v_ctx_cache[il],
-                lctx.dflash.kv.v_ctx_cache[il]->ne[0],
-                second_rows,
-                lctx.dflash.kv.v_ctx_cache[il]->ne[2],
-                lctx.dflash.kv.v_ctx_cache[il]->nb[1],
-                lctx.dflash.kv.v_ctx_cache[il]->nb[2],
-                0);
-
-            ggml_tensor * Kstore_second = ggml_cpy(ctx0, Ksrc_second, Kdst_second);
-            cb(Kstore_second, "dflash_kv_k_store", il);
-            ggml_build_forward_expand(gf, Kstore_second);
-
-            ggml_tensor * Vstore_second = ggml_cpy(ctx0, Vsrc_second, Vdst_second);
-            cb(Vstore_second, "dflash_kv_v_store", il);
-            ggml_build_forward_expand(gf, Vstore_second);
-        }
+        ggml_tensor * Vstore = ggml_set_rows(ctx0, lctx.dflash.kv.v_ctx_cache[il], Vcur_ctx, lctx.dflash.kv.cache_input_rows);
+        cb(Vstore, "dflash_kv_v_store", il);
+        ggml_build_forward_expand(gf, Vstore);
     }
 
     return gf;
