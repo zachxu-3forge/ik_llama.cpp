@@ -255,8 +255,8 @@ extern "C" size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nt
     if (Q->ne[1] >= 8 && K->type == GGML_TYPE_Q8_0) {
         size = ggml_row_size(GGML_TYPE_Q8_0, K->ne[0]) * K->ne[1]*K->ne[2]*K->ne[3];
     }
-    // multi-token GQA split-K (2..7 query tokens), must match iqk_flash_attn_noalibi
-    if (!dst->src[6] && Q->ne[1] >= 2 && Q->ne[1] <= 7 && Q->ne[3] == 1 && rk2 > 1 && Q->ne[2]/V->ne[2] == rk2 &&
+    // multi-token GQA split-K (2..8 query tokens), must match iqk_flash_attn_noalibi
+    if (!dst->src[6] && Q->ne[1] >= 2 && Q->ne[1] <= 8 && Q->ne[3] == 1 && rk2 > 1 && Q->ne[2]/V->ne[2] == rk2 &&
         K->ne[2] > 1 && nth >= 1 && K->ne[1]/32 > 1) {
         const int max_nk = iqk_fa_split_k_max_nk(ggml_row_size(K->type, K->ne[0]) + ggml_row_size(V->type, V->ne[0]));
         int nstep_k = iqk_fa_split_k_max_steps(K->ne[1], K->ne[2], nth, max_nk);
@@ -744,10 +744,10 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
         }
     }
 
-    // GQA split-K for 2..7 query tokens (e.g. speculative decoding): same scheme as the
+    // GQA split-K for 2..8 query tokens (e.g. speculative decoding): same scheme as the
     // single-token path below, each chunk is processed for every query token.
     // Must match the multi-token branch of iqk_fa_work_buffer_size.
-    if (!rs && neq3 == 1 && rk2 > 1 && rk2 == rv2 && neq1 >= 2 && neq1 <= 7 && nek2 > 1 && nek1/32 > 1 && nth >= 1) {
+    if (!rs && neq3 == 1 && rk2 > 1 && rk2 == rv2 && neq1 >= 2 && neq1 <= 8 && nek2 > 1 && nek1/32 > 1 && nth >= 1) {
         const size_t result_size_tok = (Dv + 16)*rk2*sizeof(float);
         const size_t result_size     = result_size_tok*neq1;
         const int max_nk = iqk_fa_split_k_max_nk(ggml_row_size(ggml_type(int_type_k_in), Dk) + ggml_row_size(ggml_type(int_type_v), Dv));
