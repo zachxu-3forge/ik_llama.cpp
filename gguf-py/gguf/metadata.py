@@ -505,6 +505,11 @@ class Metadata:
         if self.tags is not None:
             gguf_writer.add_tags(self.tags)
         if self.languages is not None:
-            gguf_writer.add_languages(self.languages)
+            gguf_writer.add_languages([
+                "no" if lang is False else "yes" if lang is True else str(lang)
+                for lang in self.languages
+            ])
         if self.datasets is not None:
-            gguf_writer.add_datasets(self.datasets)
+            add_datasets = getattr(gguf_writer, "add_datasets", None)
+            if add_datasets is not None:
+                add_datasets(self.datasets)

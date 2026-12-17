@@ -5387,6 +5387,43 @@ class Gemma4Model(Gemma4BaseModel):
         if ".experts." in name and not name.endswith(".weight"):
             name += ".weight"
 
+        root_map = {
+            "model.embed_tokens.weight": gguf.MODEL_TENSOR.TOKEN_EMBD,
+            "model.embed_tokens_per_layer.weight": gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD,
+            "model.norm.weight": gguf.MODEL_TENSOR.OUTPUT_NORM,
+            "model.per_layer_model_projection.weight": gguf.MODEL_TENSOR.PER_LAYER_MODEL_PROJ,
+            "model.per_layer_projection_norm.weight": gguf.MODEL_TENSOR.PER_LAYER_PROJ_NORM,
+        }
+        if name in root_map:
+            return [(self.format_tensor_name(root_map[name]), data_torch)]
+
+        layer_map = {
+            "input_layernorm.weight": gguf.MODEL_TENSOR.ATTN_NORM,
+            "post_attention_layernorm.weight": gguf.MODEL_TENSOR.ATTN_POST_NORM,
+            "pre_feedforward_layernorm.weight": gguf.MODEL_TENSOR.FFN_NORM,
+            "post_feedforward_layernorm.weight": gguf.MODEL_TENSOR.FFN_POST_NORM,
+            "pre_feedforward_layernorm_2.weight": gguf.MODEL_TENSOR.FFN_PRE_NORM_2,
+            "post_feedforward_layernorm_1.weight": gguf.MODEL_TENSOR.FFN_POST_NORM_1,
+            "post_feedforward_layernorm_2.weight": gguf.MODEL_TENSOR.FFN_POST_NORM_2,
+            "post_per_layer_input_norm.weight": gguf.MODEL_TENSOR.PER_LAYER_POST_NORM,
+            "per_layer_input_gate.weight": gguf.MODEL_TENSOR.PER_LAYER_INP_GATE,
+            "per_layer_projection.weight": gguf.MODEL_TENSOR.PER_LAYER_PROJ,
+            "layer_scalar.weight": gguf.MODEL_TENSOR.LAYER_OUT_SCALE,
+            "self_attn.q_proj.weight": gguf.MODEL_TENSOR.ATTN_Q,
+            "self_attn.k_proj.weight": gguf.MODEL_TENSOR.ATTN_K,
+            "self_attn.v_proj.weight": gguf.MODEL_TENSOR.ATTN_V,
+            "self_attn.o_proj.weight": gguf.MODEL_TENSOR.ATTN_OUT,
+            "self_attn.q_norm.weight": gguf.MODEL_TENSOR.ATTN_Q_NORM,
+            "self_attn.k_norm.weight": gguf.MODEL_TENSOR.ATTN_K_NORM,
+            "mlp.gate_proj.weight": gguf.MODEL_TENSOR.FFN_GATE,
+            "mlp.up_proj.weight": gguf.MODEL_TENSOR.FFN_UP,
+            "mlp.down_proj.weight": gguf.MODEL_TENSOR.FFN_DOWN,
+        }
+        if bid is not None and name.startswith(f"model.layers.{bid}."):
+            rest = name[len(f"model.layers.{bid}."):]
+            if rest in layer_map:
+                return [(self.format_tensor_name(layer_map[rest], bid), data_torch)]
+
         return [(self.map_tensor_name(name), data_torch)]
 
 

@@ -240,7 +240,10 @@ class GGUFWriter:
 
             for key, val in kv_data.items():
                 kv_bytes += self._pack_val(key, GGUFValueType.STRING, add_vtype=False)
-                kv_bytes += self._pack_val(val.value, val.type, add_vtype=True, sub_type=val.sub_type)
+                try:
+                    kv_bytes += self._pack_val(val.value, val.type, add_vtype=True, sub_type=val.sub_type)
+                except Exception as err:
+                    raise ValueError(f"failed to pack GGUF metadata key {key!r} (type={val.type}, sub_type={val.sub_type}, value={val.value!r}): {err}") from err
 
             fout.write(kv_bytes)
 
